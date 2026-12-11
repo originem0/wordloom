@@ -24,7 +24,7 @@
 - **三种生成入口**：输入一个单词、一次输入多个（逗号/空格分隔，最多 10 个）、粘贴文本由 AI 抽取生词后勾选
 - **重复检测**：已有单词不再调用 AI 重新生成，直接返回已有卡片
 - **卡片生成走异步 Job 队列**，状态由服务端权威返回（queued/running/done/failed/cancelled），可以取消
-- **深度分析手动触发**：新卡只有基础层。在词卡里点"生成深度分析"，或用列表上方的 Retry Deep (N) 给所有缺的卡批量补；生成后存库，再打开不会重复调用 AI
+- **深度分析手动触发**：新卡只有基础层。在词卡里点"生成深度分析"（加载时显示已耗时并支持随时取消），或用列表上方的 Retry Deep (N) 给所有缺的卡批量补；保存新的 AI 路由/超时配置时会自动取消进行中的旧深度任务；生成后存库，再打开不会重复调用 AI
 - **删除词卡**
 
 词卡结构：
@@ -53,7 +53,7 @@
 
 列表分为全部、想用、见过和已收起；全部不含已收起。每页 20 条，先在浏览器里筛选再分页，私人搜索词不进入 URL。搜索或切换分栏回第一页，翻页回到列表开头；归档导致最后一页消失时保留有效页码。切到其他页面再回来，筛选、分栏、页码与阅读位置仍在；刷新和退出登录后清掉这些临时阅读状态。
 
-打开一条表达，先读原句和自己的笔记。「补注 · AI 写的」和「回想与练习」默认展开，都可以手动折叠。提示句和练习焦点直接显示，点「编辑提示与焦点」可以改写提示、选择片段或自填焦点。需要回想的条目先显示提示，点「看答案」才显示原文、焦点、笔记和补注。
+打开一条表达，先读原句和自己的笔记。库里的原句、焦点和笔记始终可读，不再在浏览详情或列表时强制遮挡英文或施加查看冷却。「补注 · AI 写的」和「回想与练习」默认展开，都可以手动折叠。提示句和练习焦点直接显示，点「编辑提示与焦点」可以改写提示、选择片段或自填焦点。
 
 选中原句的一段文字，点「写批注」就能记下自己的理解，也可以附一组对照例句。一句可以标多处。点带下划线的片段，桌面在右侧显示批注，手机在原句下方显示。逐字重复原句的导入摘录收在底部的出处里。
 
@@ -62,13 +62,13 @@
 收下的条目分两层：
 
 - **见过**：默认的一层，随时看得到原文
-- **想用**：写一句自己的提示句（"我想说……"）才放得进去。列表、详情、时间线和中文对谈的命中里都先遮住英文；点"看答案"会记在时间线上，命中也可以先试写一句。英文对谈已经作出尝试，匹配的说法会直接显示。档位不到 3 的条目同时出题的至多 12 条，多出来的排队
+- **想用**：写一句自己的提示句（"我想说……"）放入主动练习队列，无并发队列上限，放入后立即可练，也可手动延后（`snoozedUntil`）
 
-**试一条**在输入框下面：到时间的"想用"条目每次至多出 3 条，给一个新情境（没有备用情境时给你的提示句），让你用一句英文说出来。
+**试一条与微输出**在输入框下面：到时间的"想用"条目支持单条试写，也可把 1–3 条到期表达织进一段连贯短文（微输出，`POST /api/expressions/practice`）。练习面板内可自行折叠/展开目标原文作为热身。
 
-- 提示逐级要：提示句 → 遮住目标的原场景 → 答案（等于放弃）
-- 模型只判三种："用上了" / "绕开但说通了" / "没说通"，并给至多两处最小改写；判错了可以推翻，算数的是你的结论
-- 隔 1、3、7、14、30 天各用出一次就毕业。看过答案之后 24 小时内的作答照记，不升档
+- 提示按需查看：提示句 → 原场景 → 查看原文（先看原文再写记为热身，记录但本次不升档）
+- 模型判三种："用上了" / "绕开但说通了" / "没说通"，给出与目标表达的对照和最小改写；判错了可以推翻，算数的是你的结论
+- 隔 **1、3、7、21 天** 独立产出 4 次即毕业（在练习中独立用出或在英语对谈中自发用出均计入）；阅读原句、失败或热身练习不会降档或惩罚
 - 档位和到期时间都不存库，每次从时间线现算；学习记录不单独删除，永久删除表达时整条时间线一起删除，详情展开学习记录后可查看
 - 没有到期条目时，可从见过选一条，直接填写自己的提示句。「放进想用」紧邻提示句。这个入口遵循同一套隔天练习规则
 
@@ -78,12 +78,12 @@
 
 **对谈** — 独立的沉浸式英语伙伴，地址 `/talk`
 
-- 用中文、英文或混合语言说自己的想法，对方以自然的英语回应，回复逐段显示
-- 重点纠正、整句说法和可收下的表达位于回复后的学习反馈区；回复前的查看学习反馈可直接跳到它。相同改法会去重，点"收"才加入表达库
-- 每轮检索自己的库，命中分"用出过的"和"存过没用出的"；遮挡由服务端统一处理，回看旧对话也按当前状态遮挡
-- 聊天保存在服务器上，支持继续、切换和整场删除。完整回复先保存，批注失败可以重试，不会丢掉回复
-- 偶尔把到期表达编成回顾情景，下一句英文走原有的判定和时间线；中文继续聊天不计失败
-- 每条回复前的工具栏提供听语音与学习反馈入口。Rime 朗读点击才开始，可以停止；在 AI Providers 配置密钥、声音和倍速
+- 用中文、英文或混合语言说自己的想法，对方以自然的英语流式回应，默认专注对话本身，不强行插题或说教
+- **焦点表达与学习便签**：每场对话可携带 1–3 条表达库中的焦点表达（`PATCH /api/expressions/talk/:thread/focus`），并带入用户可见可改的长期学习便签（`learning_memo`）；伙伴会在话题自然接近时留出开口机会，你在对话中自发用出的库内表达会自动识别并推进间隔进度
+- **按需单句拆解**：点击任意一轮的拆解按钮（`POST /api/expressions/talk/turn/:id/coach`），再生成整句说法、至多 2 条局部改写和至多 2 条可收表达；点"收"才加入表达库
+- **整场复盘**：对话结束后可触发复盘（`POST /api/expressions/talk/:thread/review`），提炼总结、卡壳/中式表达缺口（带中文意图与一键收进表达库）、值得留下的地道表达，以及可一键采纳的长期学习便签更新建议
+- 聊天保存在服务器上，支持继续、切换和整场删除。完整回复先保存，单句拆解或复盘失败可单独重试，不会丢掉回复
+- 每条回复前的工具栏提供听语音与拆解入口。Rime 朗读点击才开始，可以停止；在 AI Providers 配置密钥、声音和倍速
 - 新对话可填入一个开场例子，例子只填输入框，不自动发送
 
 **语言设置**
@@ -116,9 +116,9 @@
 | 前端 | React 19, Vite, Tailwind CSS v4, shadcn/ui, TanStack Query |
 | 后端 | Hono (TypeScript), Node.js |
 | 数据库 | SQLite (Drizzle ORM + libSQL) |
-| AI | 双 Provider：Gemini API + OpenAI-compatible（DeepSeek / GLM / Grok / Kimi 等中转站） |
-| 部署 | systemd + 宿主机 nginx（可选 Docker） |
-| PWA | vite-plugin-pwa。设置页可主动更新，公开词卡列表与已打开的详情支持离线阅读 |
+| AI | 双中转站槽位（中转站 1 / 中转站 2），各槽位独立可选 OpenAI 兼容或 Gemini 原生协议；OpenAI 兼容生成与探针默认走 SSE 流式重组 |
+| 部署 | systemd + 宿主机 nginx（可选 Docker）；自动检测并启用环境 HTTP(S) 代理 |
+| PWA | vite-plugin-pwa（`autoUpdate` + 自动清理旧缓存）。设置页可主动更新，公开词卡列表与已打开的详情支持离线阅读 |
 
 ## 快速开始
 
@@ -158,12 +158,14 @@ Windows（PowerShell）没有 `gunzip` 时可用 7-Zip 解压后改名为 `data/
 
 管理 AI 连接、模型探测和路由分配。此页面需要管理员登录才能访问。
 
-- **双 Provider 支持**：Gemini（官方或中转站）+ OpenAI-compatible（DeepSeek / GLM / Grok / Kimi 等），各自独立的 API Key 和 Base URL
-- **Detect & Verify** 每次最多验证服务端列出的前 10 个模型，最多同时发出 5 个请求。结果显示其中实际通过验证的模型数。
-- **Model Routing**：Cards / Deep / Utility 三条路由，每条可独立选择 provider + primary model + fallback model；第四条 Expressions 给表达库和对谈用（补注、对谈、判定、帮我挑），留空的项沿用 Cards 路由，没有 fallback model
-- **Test Routes**：每条路由可单独 ⚡ 测试，也可 Test All Routes；Cards / Deep 检查返回的 JSON 结构，Utility 检查能否返回文本，Expressions 没有自己的探测，按 Cards 的方式测它那一行的 provider 和模型
+- **双中转站解耦架构**：提供「中转站 1」和「中转站 2」两个对称槽位（沿用既有 `gemini_*` / `openai_*` 存储键，升级不丢旧密钥），每个槽位可独立设置名称别名、协议（`OpenAI 兼容` 或 `Gemini 原生`）、API Key 与 Base URL
+- **拉取模型与流式测活分离**：
+  - **拉取模型**（`verify: false`）：一次 `GET /models` 快速列出该中转站全部对话模型，保留完整可选列表，不再因为测活失败而隐藏模型
+  - **流式测活**（`verify: true`）：6 路并发（每次最多测前 40 个、单模型 15 秒超时），开启真实 SSE 流式请求并在收到首个非空内容或思考 delta 时立即中止，给每个模型标出明确状态（可用 / 无渠道 / 超时 / 鉴权 / 限流 / 异常）并把可用模型排在前面
+- **Model Routing**：Cards / Deep / Utility 三条路由，每条可独立选择中转站槽位 + 主模型 + 备选模型；第四条 Expressions 给表达库和对谈用（补注、对谈、单句拆解、整场复盘、判定、帮我挑），留空的项沿用 Cards 路由，没有备选模型
+- **Test Routes**：每条路由可单独 ⚡ 测试，也可 Test All Routes；OpenAI 兼容探针同样走 SSE 流式重组，避免思考模型在反代后断连。Cards / Deep 检查返回的 JSON 结构，Utility 检查能否返回文本，Expressions 按 Cards 的方式测它那一行的槽位和模型
 - **测试状态** 路由显示未测试、可用或失败。已保存配置的版本与探测时一致时，本标签页刷新会恢复结果和延迟。编辑配置后需要重新验证，失败详情在本次探测中显示。
-- **API Key 只写不读** 页面只显示密钥是否已配置。同一服务来源留空可沿用旧密钥，更换协议、主机或端口时需为新来源填写密钥。一次保存的配置变更在同一事务内生效。
+- **API Key 只写不读** 页面只显示密钥是否已配置。同一服务来源留空可沿用旧密钥，更换协议、主机或端口时需为新来源填写密钥。一次保存的配置变更在同一事务内生效；若变更了影响深度分析的凭据、协议、路由或超时设置，会自动取消正在运行中的旧深度分析任务。
 - **Rime 朗读**按 Coda 或 Mist v3 读取官方英语音色目录。选好音色和语速后，点「测试并试听」可以先听一段英语样音，保存后用于对谈朗读。
 
 ### Settings（`/settings`）— 公开，含管理员设置
@@ -173,19 +175,20 @@ Windows（PowerShell）没有 `gunzip` 时可用 7-Zip 解压后改名为 `data/
 - **Appearance**：亮色 / 暗色 / 跟随系统
 - **App Refresh & Cache**：强制刷新 PWA、清理本地缓存
 - **Account**：管理员登录 / 退出登录（手机上没有侧边栏，这里是唯一的入口）
-- **对谈提示词**（管理员）可查看对谈回复、学习反馈和非流式对谈各自使用的系统提示词原文。
+- **对谈提示词**（管理员）可查看对谈回复、单句拆解和整场复盘各自使用的系统提示词原文。
 - **Interface Language**（所有人）：简体中文 / English，立即更新本浏览器界面并保留偏好
 - **AI Explanation Language**（管理员）：新生成解释性文本的语言（简体中文 / English / Bilingual），不改写已有内容
 - **Network Tolerance**（管理员）：可调 `api_timeout_ms`（默认 60s，deep 路由自动 ×2）和 `api_max_retries`（默认 3）
 - **表达：帮我起草**（管理员）：在提示句旁放一个按钮，填进 AI 写的那句意思；条目还没有这一句时（补注没回来，或者那句话漏了答案被丢掉了），点它会再补注一次。默认关着，库满两周、"见过"不少于 20 条而"想用"不到 5 条时自己打开；勾上就现在打开
 
-### 容错机制
+### 容错与代理机制
 
-- **Per-route timeout 倍率**：Deep ×2，适配长输出
-- **智能重试**：仅重试暂态错误（502/503/timeout/rate limit），配额超限（RPD/TPD/quota）和认证错误立即失败
-- **Model fallback**：primary 失败后自动尝试 fallback model
+- **自动环境代理**：Node 内置 `fetch` 默认忽略系统代理变量。`pnpm dev` 与 `pnpm start` 通过 `scripts/run-server.mjs` 启动，检测到 `HTTPS_PROXY` / `HTTP_PROXY` 时自动注入 `NODE_USE_ENV_PROXY=1`；Docker 镜像默认设置 `ENV NODE_USE_ENV_PROXY=1`。启动日志会打印代理状态（仅显示 `host:port`，不打印凭据），网络错误会自动展开底层错误码并给出代理排查提示
+- **SSE 流式防断连**：OpenAI 兼容生成与单路由测试均开启 `stream: true` 并按 SSE 帧重组内容，保持思考模型长响应期间连接活跃；若中转站忽略 `stream: true` 返回普通 JSON，自动兼容解析
+- **Per-route timeout 倍率与快速切备选**：Deep 路由自动获得 2× 超时；单次深度分析打满完整超时窗口后不再原地重试 3 次，而是立即切换备选模型（`retryOnTimeout: false`）
+- **智能重试**：仅重试暂态错误（502/503/timeout/rate limit/流中断 `terminated` 等），配额超限（RPD/TPD/quota）和认证错误立即失败；任务被取消时立即中止上游请求，不再重试
 - **日志可追溯**：retry 和 fallback 切换均打印具体错误原因
-- **表达库的调用是例外**：补注、挑选和判定每次只试一次，最多等 45 秒，不换模型。对谈分回复和批注两阶段，共享 45 秒时限，5 秒内的暂态失败可自动重试一次，已有文字输出后不重试；配额和认证错误直接失败。Network Tolerance 的设置不影响这些调用。完整回复会保存，批注和判定失败都可以重试
+- **表达库的调用是例外**：补注、挑选、判定、单句拆解和整场复盘每次只试一次，最多等 45 秒，不换模型。对谈流式回复 5 秒内的暂态失败可自动重试一次，已有文字输出后不重试；配额和认证错误直接失败。Network Tolerance 的设置不影响这些调用。完整回复会保存，拆解、复盘和判定失败都可以重试
 
 ### 权限与安全
 
@@ -196,7 +199,7 @@ Windows（PowerShell）没有 `gunzip` 时可用 7-Zip 解压后改名为 `data/
   - 私人响应带 `Cache-Control: no-store`。退出登录会同时关闭其他已打开标签页的私人页面，并清除表达数据和探测缓存。
   - 运行时新增的原文、提问和作答只走请求体，不进查询串、服务端日志、报错信息或 `jobs` / `settings` 表，也不会自动导出到 `seed/`。仓库中的 40 条笔记表达是维护者明确授权的静态内容，用户自己的对谈和练习流水不包含在内
   - 它们是不可信文本：进 prompt 时放在数据区，模型没有工具、发起不了写入，模型写回来的内容一律按纯文本显示
-  - **会发给模型的**（经过你自己配的 provider 或中转站）：收下的原文和上文（补注）；对谈的消息、服务端取出的历史和表达索引（想用目标的英文先遮挡）；点"帮我挑"时框里的整段对话；练习的题面、作答和目标表达。点"听语音"时，当前可见的回复发给 Rime，密钥留在服务端
+  - **会发给模型的**（经过你自己配的 provider 或中转站）：收下的原文和上文（补注）；对谈的消息、服务端取出的历史、可选的 1–3 条焦点表达与学习便签（以及单句拆解/整场复盘所需的本场对话）；点"帮我挑"时框里的整段对话；单条试写与微输出练习的题面、作答和目标表达。点"听语音"时，当前可见的回复发给 Rime，密钥留在服务端
 - **管理页面**：AI Providers (`/providers`) 需要管理员登录，未登录时导航里不出现
 - **API key 不回传**：`GET /api/settings` 只对管理员开放，对 key 只回答有没有配置，不返回值
 - **CSRF 防护**：GET / HEAD / OPTIONS 之外的请求强制检查 Origin header
@@ -210,41 +213,43 @@ Windows（PowerShell）没有 `gunzip` 时可用 7-Zip 解压后改名为 `data/
 - 可通过 `POST /api/jobs/:id/cancel` 发起取消（best effort）
 - 兼容旧客户端：不带 `async=1` 仍可走同步返回
 - 以上接口都需要管理员会话
-- 页面用 `POST /api/cards/:id/deep?async=1` 生成深度分析。已有内容直接返回词卡，进行中的同卡请求共享任务 ID。旧客户端可同步等待同一任务。取消批次会停止该批次创建的子任务。
+- 页面用 `POST /api/cards/:id/deep?async=1` 生成深度分析。已有内容直接返回词卡，进行中的同卡请求共享任务 ID；加载期间可手动点「取消」调 `POST /api/jobs/:id/cancel` 立即中止，保存影响深度分析的 AI 配置时也会自动取消进行中的旧深度任务。旧客户端可同步等待同一任务。取消批次会停止该批次创建的子任务。
 
 ### 配置参考
 
 | 配置项 | 说明 | 默认值 |
 |---|---|---|
-| Gemini API Key | Gemini API 密钥或中转站密钥 | 按需填写 |
-| Gemini Base URL | 留空用 Google 官方 API；填中转站地址走代理 | Google 官方 |
-| OpenAI API Key | OpenAI-compatible 提供商的 API 密钥 | 按需填写 |
-| OpenAI Base URL | 如 `https://api.deepseek.com` | 必填（使用 OpenAI provider 时） |
-| `{route}_provider` | 每条路由的 AI 提供商 | `gemini` |
+| 中转站 1（`gemini_*`） | 名称、协议（`gemini` / `openai`）、API Key、Base URL | 协议默认 `gemini`；URL 留空走 Google 官方 |
+| 中转站 2（`openai_*`） | 名称、协议（`openai` / `gemini`）、API Key、Base URL | 协议默认 `openai`；使用 OpenAI 协议时 URL 必填 |
+| `{route}_provider` | 每条路由使用的中转站槽位（`gemini` = 中转站 1，`openai` = 中转站 2） | `gemini` |
 | Cards Model / Fallback | 卡片生成（短 JSON）主/备模型 | 见表下说明 / 空 |
 | Deep Model / Fallback | 深度分析（长 JSON）主/备模型 | 见表下说明 / 空 |
 | Utility Model / Fallback | 轻量任务（抽词）主/备模型 | 见表下说明 / 空 |
-| Expressions Model | 表达库与对谈的模型，没有备用模型 | 空（沿用 Cards 的 provider 和模型） |
+| Expressions Model | 表达库与对谈的模型，没有备用模型 | 空（沿用 Cards 的槽位和模型） |
 | API Timeout | 单次 AI 请求超时（deep 自动 ×2），可设 5–300 秒 | `60000` ms |
 | Max Retries | 每个模型最多尝试几次（含第一次），可设 1–6 | `3` |
 
-主模型留空时：Gemini 路由用 `gemini-2.5-flash`（库里留有旧版的 `general_model` 设置时用它）；OpenAI-compatible 路由没有默认值，必须选一个。
+主模型留空时：走 Gemini 原生协议的路由用 `gemini-2.5-flash`（库里留有旧版的 `general_model` 设置时用它）；OpenAI 兼容协议没有默认值，必须选一个。
 
-**使用中转站示例**：如果你的中转站是 `https://x666.me`，在 AI Providers 中：
+**使用中转站示例**：如果你的中转站是 `https://x666.me`，在 AI Providers 的任意一个中转站槽位中：
+- 名称 → 可填自定义别名方便区分
+- 协议 → 选 `OpenAI 兼容` 或 `Gemini 原生`
 - API Key → 中转站给的 key
 - API Base URL → `https://x666.me`
-- 先点 **Detect & Verify** 探测并验证可用模型
-- 在 Cards / Deep / Utility 路由里从检测结果中选主模型和 fallback
+- 先点 **拉取模型** 获取全量模型列表，再按需点 **流式测活** 标记实际可用模型
+- 在 Cards / Deep / Utility / Expressions 路由里选定槽位、主模型和 fallback
 - 点 **Test All Routes** 或每条路由的 ⚡ 验证实际可用性
 
 ## 项目结构
 
 ```
+scripts/
+└── run-server.mjs          # 自动检测 HTTP(S)_PROXY 并注入 NODE_USE_ENV_PROXY=1 的启动包装脚本
 src/
 ├── client/                 # React SPA
 │   ├── components/
 │   │   ├── cards/          # Word Forge（统一查/造输入、词卡详情、集合视图）
-│   │   ├── expressions/    # 表达库与对谈（收 / 帮我挑、流式聊天、朗读、回顾、时间线）
+│   │   ├── expressions/    # 表达库与对谈（收 / 帮我挑、单条与微输出练习、流式聊天、单句拆解、整场复盘、朗读）
 │   │   ├── settings/       # SettingsPage + AIProvidersPage + SettingWidgets
 │   │   ├── layout/         # 导航壳（5 tab: 表达/对谈/Cards/AI/Settings）、任务面板、错误边界
 │   │   ├── auth/           # 登录页、AuthGuard、AdminOnly
@@ -253,30 +258,29 @@ src/
 │   ├── lib/                # API 客户端、SVG 转图片、工具函数
 │   └── store/              # Zustand（任务队列、主题）
 ├── server/                 # Hono 后端
-│   ├── index.ts            # 进程入口：生产环境缺 AUTH_TOKEN / AUTH_SECRET 时拒绝启动
+│   ├── index.ts            # 进程入口：校验生产凭据、启动代理状态日志、清理孤儿任务
 │   ├── app.ts              # 中间件顺序 + 路由装配（测试直接 import，不占端口）
 │   ├── routes/             # API 路由（auth, cards, settings, settingsTest, jobs, expressions）
 │   ├── services/
-│   │   ├── ai-router.ts    # Provider 分发（读 {route}_provider 设置）
-│   │   ├── ai-shared.ts    # Retry/timeout/settings/semaphore/fallback
+│   │   ├── ai-router.ts    # 槽位 + 协议分发（读 {route}_provider 与 {slot}_protocol）
+│   │   ├── ai-shared.ts    # Retry/timeout/proxy diagnostics/settings/semaphore/fallback
 │   │   ├── ai-prompts.ts   # Prompt 常量 + 语言指令（cards / deep）
 │   │   ├── ai-normalize.ts # JSON 解析 + schema drift 容错
-│   │   ├── gemini.ts       # Gemini SDK 调用
-│   │   ├── openai-compat.ts # OpenAI-compatible raw fetch 调用
-│   │   ├── expressions-view.ts # 表达库唯一的读路径：折叠、遮挡、出给页面的形状
-│   │   ├── expressions-fold.ts # 从时间线算档位和到期时间（纯函数）
-│   │   ├── expressions-talk.ts # 对谈：索引、遮挡、流式回复、存储与批注重试
-│   │   ├── expressions-review.ts # 到期回顾选择和下一句作答
+│   │   ├── gemini.ts       # Gemini 原生协议调用
+│   │   ├── openai-compat.ts # OpenAI 兼容 SSE 流式调用
+│   │   ├── expressions-view.ts # 表达库读路径：折叠间隔状态、输出页面形状
+│   │   ├── expressions-fold.ts # 从时间线算档位和到期时间（纯函数，1/3/7/21 天四步）
+│   │   ├── expressions-talk.ts # 对谈：焦点表达、学习便签、流式回复、自发用出检测、按需拆解、整场复盘
 │   │   ├── expressions-speech.ts # Rime 朗读与长回复分段
-│   │   ├── expressions-try.ts  # 试一条：出题、作答、判定回填、推翻、页面上的数
-│   │   ├── expressions-ai.ts   # 补注、对谈回复与批注、判定、帮我挑
-│   │   ├── jobs.ts         # 异步任务（建任务、状态流转、启动时清理孤儿任务）
+│   │   ├── expressions-try.ts  # 试一条与微输出段落练习：出题、作答、判定、推翻、统计
+│   │   ├── expressions-ai.ts   # 补注、对谈回复/拆解/复盘、单条与微输出判定、帮我挑
+│   │   ├── jobs.ts         # 异步任务（建任务、去重、取消、按类型批量取消、清理孤儿任务）
 │   │   └── semaphore.ts    # AI 调用的并发上限
 │   ├── middleware/         # guard（/api 默认拒绝 + 公开白名单 + 表达库的私有守卫）、auth（httpOnly cookie + HMAC session）、rateLimit
-│   └── db/                 # Drizzle schema + 连接；保留旧表，表达与对谈使用 expressions / encounters / talk_turns
+│   └── db/                 # Drizzle schema + 连接；保留旧表，表达与对谈使用 expressions / encounters / talk_threads / talk_turns
 └── shared/                 # 共享类型、校验、默认值与 SSE 解析（expressions.ts / sse.ts 等）
 
-drizzle/                    # SQL 迁移与生成下一次迁移所需的快照
+drizzle/                    # SQL 迁移（含 0017_talk_v4_redesign.sql）与快照
 tools/                      # 备份、语块导出、模型评测
 └── vocabulary/             # 提取词表、批量造卡及随仓库发布的 CEFR 词表
 deploy/                     # systemd 单元、nginx 反代示例与 Cloudflare 真实 IP 配置
@@ -360,7 +364,7 @@ mkdir -p backups
 
 `backups/` 与数据库在同一块盘上，只防误删和写坏，不防磁盘损坏；重要数据请再同步到机器之外。
 
-服务启动和 `pnpm dev` 都会应用待执行迁移。升级前备份数据库，解压到另一文件并运行 `PRAGMA integrity_check`。0014 至 0016 会更新旧记录。需要恢复到升级前状态时，停服务后配套恢复旧构建和备份，并保留当前数据库及其 WAL 文件。
+服务启动和 `pnpm dev` 都会应用待执行迁移。升级前备份数据库，解压到另一文件并运行 `PRAGMA integrity_check`。0014 至 0016 会更新旧记录，0017 为表达延后与对谈 v4 焦点/复盘字段加列。需要恢复到升级前状态时，停服务后配套恢复旧构建和备份，并保留当前数据库及其 WAL 文件。
 
 ### Docker
 
@@ -395,7 +399,7 @@ pnpm test            # 使用内存 SQLite，不会碰 data/app.db
 
 CI 在推送到 `main`、`refactor/v3.2` 以及 PR 更新时运行这些检查，另做生产构建、生产依赖审计，并用临时数据库验证容器启动和正式来源登录。
 
-2026-11-27 修复复核覆盖 52 个文件、948 项测试。本轮 Chrome 验证了公开词卡在线与离线阅读、关闭或返回时保留表达草稿，以及一个标签页退出后另一个标签页立即离开私人页面。此前 1280px、390px、320px 下的布局与永久删除验收记录在界面文档中。[修复复核](docs/code-review-2026-11-27.md) · [界面验收](docs/refactor/07-ui-experience.md)
+2026-12-11 验证覆盖 51 个测试文件、684 项测试（含对谈/表达 v4 重构、双中转站解耦、SSE 流式测活、代理检测与深度任务取消用例），`tsc -b --force`、`eslint` 与 `pnpm build` 全部通过。此前 2026-11-27 复核与多视口验收记录见 [修复复核](docs/code-review-2026-11-27.md) · [界面验收](docs/refactor/07-ui-experience.md)
 
 ### 表达库的两份评测
 
@@ -457,6 +461,7 @@ Remove-Item Env:DATABASE_URL   # 不清掉的话，这个终端里接着 pnpm de
 | `HOST` | 服务监听地址。Compose 容器显式设置为 `0.0.0.0`，宿主机仅发布回环端口 | 否（默认 `127.0.0.1`） |
 | `DATABASE_URL` | SQLite 连接字符串 | 否（默认 `file:data/app.db`） |
 | `PORT` | 服务端口 | 否（默认 3001） |
+| `HTTPS_PROXY` / `HTTP_PROXY` | 外访 AI 中转站用的代理地址。通过 `pnpm dev` / `pnpm start`（`scripts/run-server.mjs`）或 Docker 启动时会自动启用 `NODE_USE_ENV_PROXY=1`；直接执行 `node dist/server/index.js` 时需自行设置 `NODE_USE_ENV_PROXY=1` | 否 |
 
 开发环境未设 `AUTH_TOKEN` 时，只有通过本机回环地址访问的本机请求能使用一般管理功能。远程请求仍可浏览公开词卡。
 

@@ -316,3 +316,15 @@ P2 页面这边补全的（05 说的是接口）：
 用户同时指出已有表达缺少删除。新增私有 DELETE 路由与详情底部的永久删除，确认后以 SQLite 外键级联删除该条学习时间线。取消不请求，失败保留记录与未保存内容，执行中禁用其他写操作；成功关闭详情、更新列表/统计及词卡关联。删除标记和取消旧读取阻止迟到的补注恢复缓存；对谈写入前重新检查命中是否仍存在，避免表达在批注期间被删除而触发外键失败。已有对谈文本不删除。
 
 类型检查、lint、52 文件/901 项测试和完整构建通过。浏览器在 1280/390/320px 验证删除确认、取消、失败恢复与无溢出；使用模拟条目，没有删除真实表达或调用模型。数据和功能仍提交到 `refactor/v3.2`；公共种子是静态授权快照，应用内删除不回写 Git 历史，后续用户新增的数据不自动发布。
+
+## 18. 2026-12-11 对谈与表达 v4 重构、双中转站解耦、代理自动检测与深度分析容错
+
+本轮交付两大部分改动：
+
+1. **对谈与表达 v4 重构（迁移 `0017_talk_v4_redesign.sql`）**：移除表达库浏览阶段的强制英文遮挡、24 小时查看冷却与 12 条活跃队列上限，将回忆隐藏下沉为练习面板本地状态；时间线折叠（`src/server/services/expressions-fold.ts`）改为 1 / 3 / 7 / 21 天四步独立产出毕业，新进入想用立即可练并支持 `snoozed_until` 手动延后，新增 1–3 条表达的微输出段落练习（`POST /api/expressions/practice`）。对谈删除旧的每四轮硬插回顾模块（`expressions-review.ts`），改为三阶段架构（`conversation-prompts.ts`：`reply` / `coach` / `review`）：流式回复支持携带 1–3 条焦点表达（`PATCH /talk/:thread/focus`）与用户可见可改的长期学习便签（`settings.learning_memo`），自动识别用户在对谈中自发用出的库内表达并推进间隔进度；单句拆解改为按需触发（`POST /talk/turn/:id/coach`）；新增整场复盘（`POST /talk/:thread/review`）提炼表达缺口、可收表达与便签更新建议。PWA 改为 `autoUpdate` 并自动清理旧缓存。
+2. **双中转站解耦、自动代理与深度分析可靠性**：
+   - 将 AI Providers 重构为对称的「中转站 1 / 中转站 2」槽位（沿用 `gemini_*` / `openai_*` 键避免旧密钥丢失），每槽位通过 `${slot}_protocol` 独立选择 `OpenAI 兼容` 或 `Gemini 原生` 协议并支持自定义别名；拆开快速「拉取模型」（`verify: false`，保留全量对话模型）与 6 路并发 SSE 首字「流式测活」（`verify: true`，最多 40 个、单模型 15 秒，展示细粒度状态徽章）。OpenAI 兼容生成与单路由测试升级为 SSE 流式重组以防止思考模型在反代下断连。
+   - 新增 `scripts/run-server.mjs` 并在 `package.json`（`dev:server` / `start`）和 `Dockerfile`（`ENV NODE_USE_ENV_PROXY=1`）接入自动环境代理支持，启动时打印脱敏代理状态日志，`formatFetchError` 展开 undici 底层错误码并给出代理提示。
+   - 深度分析改为 `retryOnTimeout: false`（打满 2× 超时后直接切换备选模型，不再 3× 重复等待），`retryWithBackoff` 补齐 `terminated` 流中断重试与取消信号即时退出；`PUT /api/settings` 变更影响深度分析的配置时自动调用 `cancelActiveJobs(["deep", "deep-batch"])` 释放去重 `workKey` 并中止旧上游请求；词卡详情加载条增加 `ElapsedSeconds` 实时读秒和管理员「取消」按钮。
+
+验证：`pnpm exec tsc -b --force`、`pnpm lint`、`pnpm exec vitest run`（51 个测试文件 / 684 项测试全通过）和 `pnpm build` 全部通过；本机实测通过代理验证双中转站模型拉取、流式测活与 `card=3384` 深度分析入库。用户真实召回/判定评测样本与线上反代验收仍留待后续。
