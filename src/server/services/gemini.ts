@@ -2,7 +2,7 @@ import { geminiTransport } from "./gemini-transport.js";
 import { aiCardsResponseSchema, aiDeepLayerSchema } from "../../shared/validation.js";
 import {
   Semaphore,
-  getProviderCredentials,
+  getRelayConfig,
   runWithModelFallback,
   runJsonCall,
   runTextCall,
@@ -10,6 +10,7 @@ import {
   type JsonCall,
   type StreamCall,
   type ParsedCard,
+  type RelaySlot,
 } from "./ai-shared.js";
 import { parseJsonLenient, normalizeCardsPayload, withCoreSchema } from "./ai-normalize.js";
 import {
@@ -29,8 +30,22 @@ const geminiDeepSemaphore = new Semaphore(2);   // deep analysis only
 // Gemini client
 // ---------------------------------------------------------------------------
 
-async function getClient() {
-  const { apiKey, baseUrl } = await getProviderCredentials("gemini");
+function geminiSlotModelKeys(slot: RelaySlot, route: string, kind: "primary" | "fallback"): string[] {
+  if (slot === "openai") {
+    return kind === "primary" ? [`${route}_openai_model`] : [`${route}_openai_fallback_model`];
+  }
+  return kind === "primary"
+    ? [`${route}_model`, "general_model"]
+    : [`${route}_fallback_model`, "general_fallback_model"];
+}
+
+function geminiSlotDirectKeys(slot: RelaySlot, route: string): string[] {
+  if (slot === "openai") return [`${route}_openai_model`, "cards_openai_model"];
+  return [`${route}_model`, "cards_model", "general_model"];
+}
+
+async function getClient(slot: RelaySlot = "gemini") {
+  const { apiKey, baseUrl } = await getRelayConfig(slot);
   if (!apiKey)
     throw new Error("Gemini API Key not configured. Set it in AI Providers.");
   return geminiTransport(apiKey, baseUrl);
@@ -41,18 +56,18 @@ async function getClient() {
 // ---------------------------------------------------------------------------
 
 export async function geminiGenerateCards(
-  words: string[], signal?: AbortSignal,
+  words: string[], signal?: AbortSignal, slot: RelaySlot = "gemini",
 ): Promise<{ success: ParsedCard[]; failed: { word: string; error: string }[] }> {
   await acquireSemaphore(geminiSemaphore);
   try {
     const languageInstruction = await getExplanationLanguageInstruction();
     return await runWithModelFallback({
-      primaryKeys: ["cards_model", "general_model"],
+      primaryKeys: geminiSlotModelKeys(slot, "cards", "primary"),
       primaryFallback: "gemini-2.5-flash",
-      fallbackKeys: ["cards_fallback_model", "general_fallback_model"],
+      fallbackKeys: geminiSlotModelKeys(slot, "cards", "fallback"),
       label: "generateCards", signal,
       run: async (model, signal) => {
-        const ai = await getClient();
+        const ai = await getClient(slot);
         const response = await ai.generateContent({
           model,
           contents: `${CARDS_PROMPT}\n\nLanguage preference: ${languageInstruction}\n\nWords to analyze: ${JSON.stringify(words)}`,
@@ -119,7 +134,7 @@ export async function geminiGenerateCards(
 // ---------------------------------------------------------------------------
 
 export async function geminiGenerateDeepLayer(
-  word: string, signal?: AbortSignal,
+  word: string, signal?: AbortSignal, slot: RelaySlot = "gemini",
 ): Promise<{
   familyComparison: unknown[];
   familyBoundaryNote?: string;
@@ -132,13 +147,16 @@ export async function geminiGenerateDeepLayer(
   try {
     const languageInstruction = await getExplanationLanguageInstruction();
     return await runWithModelFallback({
-      primaryKeys: ["deep_model", "general_model"],
+      primaryKeys: geminiSlotModelKeys(slot, "deep", "primary"),
       primaryFallback: "gemini-2.5-flash",
-      fallbackKeys: ["deep_fallback_model", "general_fallback_model"],
+      fallbackKeys: geminiSlotModelKeys(slot, "deep", "fallback"),
       label: "generateDeepLayer", signal,
       timeoutMultiplier: 2,
+      // Deep analysis already gets 2× the base timeout; if a slow model exhausts
+      // the entire budget, switch straight to the fallback instead of waiting 3×.
+      retryOnTimeout: false,
       run: async (model, signal) => {
-        const ai = await getClient();
+        const ai = await getClient(slot);
         const response = await ai.generateContent({
           model,
           contents: `${DEEP_PROMPT}\n\nLanguage preference: ${languageInstruction}\n\nWord: "${word}"`,
@@ -174,16 +192,16 @@ export async function geminiGenerateDeepLayer(
 // geminiExtractWords
 // ---------------------------------------------------------------------------
 
-export async function geminiExtractWords(text: string): Promise<string[]> {
+export async function geminiExtractWords(text: string, slot: RelaySlot = "gemini"): Promise<string[]> {
   await acquireSemaphore(geminiSemaphore);
   try {
     return await runWithModelFallback({
-      primaryKeys: ["utility_model", "general_model"],
+      primaryKeys: geminiSlotModelKeys(slot, "utility", "primary"),
       primaryFallback: "gemini-2.5-flash",
-      fallbackKeys: ["utility_fallback_model", "general_fallback_model"],
+      fallbackKeys: geminiSlotModelKeys(slot, "utility", "fallback"),
       label: "extractWords",
       run: async (model, signal) => {
-        const ai = await getClient();
+        const ai = await getClient(slot);
         const response = await ai.generateContent({
           model,
           contents: `Extract English words worth studying from the following text. Exclude common/simple words (the, is, a, it, etc.). Focus on vocabulary useful for intermediate-to-advanced English learners.
@@ -220,16 +238,16 @@ ${text}`,
 // geminiJson — one attempt; the task that asked validates the answer
 // ---------------------------------------------------------------------------
 
-export async function geminiJson(opts: JsonCall): Promise<unknown> {
+export async function geminiJson(opts: JsonCall, slot: RelaySlot = "gemini"): Promise<unknown> {
   return runJsonCall({
     semaphore: geminiSemaphore,
-    modelKeys: [`${opts.route}_model`, "cards_model", "general_model"],
+    modelKeys: geminiSlotDirectKeys(slot, opts.route),
     defaultModel: "gemini-2.5-flash",
     label: opts.label,
     signal: opts.signal,
     retryFast: opts.retryFast,
     run: async (model, signal) => {
-      const ai = await getClient();
+      const ai = await getClient(slot);
       const response = await ai.generateContent({
         model,
         contents: opts.user,
@@ -240,18 +258,18 @@ export async function geminiJson(opts: JsonCall): Promise<unknown> {
   });
 }
 
-export async function geminiTextStream(opts: StreamCall): Promise<string> {
+export async function geminiTextStream(opts: StreamCall, slot: RelaySlot = "gemini"): Promise<string> {
   let received = false;
   return runTextCall({
     semaphore: geminiSemaphore,
-    modelKeys: [`${opts.route}_model`, "cards_model", "general_model"],
+    modelKeys: geminiSlotDirectKeys(slot, opts.route),
     defaultModel: "gemini-2.5-flash",
     label: opts.label,
     signal: opts.signal,
     retryFast: opts.retryFast,
     canRetry: () => !received,
     run: async (model, signal) => {
-      const ai = await getClient();
+      const ai = await getClient(slot);
       const stream = await ai.generateContentStream({ model, contents: opts.user, config: { abortSignal: signal, systemInstruction: opts.system } });
       let text = "";
       let finished = false;

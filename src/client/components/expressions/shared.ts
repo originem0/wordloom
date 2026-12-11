@@ -18,6 +18,7 @@ export const AREA_CLASS =
   "w-full rounded-md border border-input bg-transparent px-3 py-2 text-base shadow-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 md:text-sm dark:bg-input/30";
 
 export const day = (ms: number) => formatUiDate(ms);
+export const shortDay = (ms: number) => formatUiDate(ms, { month: "numeric", day: "numeric" });
 
 // Without AUTH_TOKEN the app treats everyone as the admin, and the server
 // refuses to serve private data. What 表达 and 对谈 say then.
@@ -26,8 +27,8 @@ export const noAuthNote = () => translate(
   "The expression library and conversations are private. Set AUTH_TOKEN, restart the server, and sign in to use them. For a trial on this computer, set EXPRESSIONS_OPEN_LOCALLY=1 and restart instead; signing in is then optional.",
 );
 
-/** What stands for an entry in a list: `text` is null while the server withholds the English. */
-export const titleOf = (e: Pick<ExpressionSummary, "text" | "intent">) => e.text ?? e.intent ?? translate("（未显示）", "(Hidden)");
+/** What stands for an entry in a list: always its English text (falling back to intent if empty). */
+export const titleOf = (e: Pick<ExpressionSummary, "text" | "intent">) => e.text || e.intent || translate("（无内容）", "(Empty)");
 
 // The source tag last chosen, for this visit only: it outlives the page (a look
 // at Cards and back) and is gone with a refresh. Never written to storage, and

@@ -115,12 +115,12 @@ async function recall(): Promise<number> {
     // No thread: every case opens a conversation, so none is answered in the light of another.
     n.wanted += wanted[i].length;
     const out = await timed(() => talk({ said: c.need, messageId: randomUUID() }, { onDelta: async () => {} })).catch(() => null);
-    if (!out || "failed" in out || out.coachingFailure) {
+    if (!out || "failed" in out) {
       n.failed++;
-      console.log(`${i + 1}. FAILED  ${c.need}  (no answer${out ? `: ${"failed" in out ? out.failed : out.coachingFailure}` : ""}, ${last()})`);
+      console.log(`${i + 1}. FAILED  ${c.need}  (no answer${out ? `: ${out.failed}` : ""}, ${last()})`);
       continue;
     }
-    const got = out.mine.map((h) => h.expression.id);
+    const got = out.usedExpressions.map((h) => h.id);
     const missing = wanted[i].filter((x) => !x.ids.some((id) => got.includes(id)));
     const extra = got.filter((id) => !wanted[i].some((x) => x.ids.includes(id)));
     const found = wanted[i].length - missing.length;
@@ -133,7 +133,6 @@ async function recall(): Promise<number> {
         `${i + 1}. ${verdict.padEnd(6)}  ${c.need}  ->  [${got.map(name).join(", ")}]`,
         missing.length ? `missing [${missing.map((x) => JSON.stringify(x.want)).join(", ")}]` : "",
         extra.length ? `beyond what was expected [${extra.map(name).join(", ")}]` : "",
-        out.searched < out.total ? `index held ${out.searched} of ${out.total} entries` : "",
         last(),
       ].filter(Boolean).join("  "),
     );

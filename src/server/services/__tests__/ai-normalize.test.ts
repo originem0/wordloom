@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { normalizeCoreSchema, withCoreSchema } from "../ai-normalize.js";
+import { normalizeCardsPayload, normalizeCoreSchema, withCoreSchema } from "../ai-normalize.js";
 
 describe("the schema a deep layer names", () => {
   it("keeps the ones the card can draw, and none", () => {
@@ -29,5 +29,15 @@ describe("the schema a deep layer names", () => {
     expect(
       withCoreSchema({ familyComparison: [], boundaryTests: [], schemaAnalysis: { coreSchema: "Route", coreImageText: "x" } }).schemaAnalysis,
     ).toEqual({ coreSchema: "path", coreImageText: "x" });
+  });
+});
+
+describe("normalizeCardsPayload", () => {
+  it("wraps a bare single-card object returned by json_object relays", () => {
+    const out = normalizeCardsPayload({ word: "signal", coreMeaning: "信号", collocations: "give a signal, send a signal" });
+    expect(Array.isArray(out)).toBe(true);
+    expect(out).toEqual([
+      expect.objectContaining({ word: "signal", coreMeaning: "信号", collocations: ["give a signal", "send a signal"] }),
+    ]);
   });
 });

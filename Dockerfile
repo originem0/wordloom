@@ -37,6 +37,7 @@ EXPOSE 3001
 ENV NODE_ENV=production
 ENV PORT=3001
 ENV HOST=0.0.0.0
+ENV NODE_USE_ENV_PROXY=1
 
 # Start server (migrations are applied at startup)
 CMD ["node", "dist/server/index.js"]

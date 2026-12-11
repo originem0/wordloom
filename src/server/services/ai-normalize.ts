@@ -203,11 +203,14 @@ export function normalizeCardObject(value: unknown): unknown {
 export function normalizeCardsPayload(parsed: unknown): unknown {
   let payload: unknown = parsed;
 
-  // Some models wrap the array in an object.
+  // Some models wrap the array in an object, and relays translating Gemini's
+  // responseMimeType=application/json to OpenAI json_object return a bare
+  // single-card object because json_object forbids top-level arrays.
   if (isRecord(payload)) {
     if (Array.isArray(payload.cards)) payload = payload.cards;
     else if (Array.isArray(payload.data)) payload = payload.data;
     else if (Array.isArray(payload.items)) payload = payload.items;
+    else if (typeof payload.word === "string") payload = [payload];
   }
 
   if (Array.isArray(payload)) return payload.map(normalizeCardObject);

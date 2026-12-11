@@ -72,10 +72,11 @@ describe("collocations and phrases", () => {
   });
 });
 
-function saved(id: number, text: string | null, overrides: Partial<ExpressionSummary> = {}): ExpressionSummary {
+function saved(id: number, text: string, overrides: Partial<ExpressionSummary> = {}): ExpressionSummary {
   return {
-    id, text, masked: false, focus: null, status: "seen", intent: null, intentBy: null,
+    id, text, masked: false, focus: null, status: "seen", intent: null, intentBy: null, aiIntent: null,
     sourceType: null, sourceTitle: null, occurredAt: null, createdAt: id, updatedAt: id,
+    level: 0, dueAt: null, due: false, snoozedUntil: null,
     produced: false, graduated: false, queued: false, ...overrides,
   };
 }
@@ -122,7 +123,7 @@ describe("sentences from the reader's expression library", () => {
     const entries = [
       saved(5, "Block the road.", { status: "retired" }),
       saved(4, "Block the road.", { masked: true, status: "active" }),
-      saved(3, null, { masked: true, status: "active" }),
+      saved(3, "", { masked: true, status: "active" }),
       saved(2, "Block the road.", { status: "active", graduated: true }),
       saved(1, "Block another road."),
     ];

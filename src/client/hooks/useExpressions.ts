@@ -4,7 +4,8 @@ import { ApiError, apiFetch, apiResponse } from "@/client/lib/api";
 import { readSSE } from "@/shared/sse";
 import type {
   AttemptRequest, AttemptResponse, CaptureRequest, EncounterRequest, ExpressionDetail, ExpressionListResponse, ExpressionPatch,
-  OverturnRequest, PassageNoteChange, PickResponse, RevealRequest, SceneResponse, StatsResponse, TalkListResponse, TalkRequest, TalkThreadResponse, TalkTurn,
+  OverturnRequest, PassageNoteChange, PickResponse, PracticeRequest, PracticeResponse, SceneResponse, StatsResponse,
+  TalkFocusExpression, TalkFocusRequest, TalkListResponse, TalkRequest, TalkReview, TalkThreadResponse, TalkTurn,
   TryResponse,
 } from "@/shared/expressions";
 
@@ -95,13 +96,10 @@ export function useDeleteExpression() {
 }
 
 /**
- * A reveal, an attempt, a turn of 对谈. What these answer with is not the
- * entry as the page may keep it: a judgement, the hits, or the English of a
- * masked entry this once. So the answer goes to the caller and nowhere else
- * (a reveal left in the cache would be shown again with no row saying so), and
- * since each of them wrote to a timeline, whatever is on screen of the library
- * is read again. Except the scenes in 试一条: none of these writes changes
- * where an entry was first met.
+ * An attempt, a micro-output practice, a turn of 对谈, or a thread action.
+ * The answer goes to the caller, and since each of them writes to timelines or
+ * conversation state, whatever is on screen of the library is invalidated
+ * (except scenes in 试一条, which only reflect where an entry was first met).
  */
 function useAct<V, R>(request: (vars: V) => Promise<R>) {
   const qc = useQueryClient();
@@ -111,8 +109,6 @@ function useAct<V, R>(request: (vars: V) => Promise<R>) {
   return useMutation({ mutationFn: request, gcTime: 0, onSuccess: reload });
 }
 
-/** Answers with the entry unmasked, once. Hold it in the component that asked; the next read is masked again. */
-export const useReveal = () => useAct(({ id, cue }: RevealRequest & { id: number }) => send("POST", `/${id}/reveal`, { cue }));
 export const useAttempt = () =>
   useAct(({ id, ...body }: AttemptRequest & { id: number }) => send<AttemptResponse>("POST", `/${id}/attempts`, body));
 /** Asks again for a judgement that did not come back; it lands on the same row. */
@@ -120,6 +116,9 @@ export const useJudge = () => useAct((encounterId: number) => send<AttemptRespon
 export const useOverturn = () =>
   useAct(({ encounterId, outcome }: OverturnRequest & { encounterId: number }) =>
     send<AttemptResponse>("POST", `/attempts/${encounterId}/overturn`, { outcome }));
+/** Micro-output: weave 1–3 due expressions into a short cohesive paragraph. */
+export const usePractice = () =>
+  useAct((body: PracticeRequest) => send<PracticeResponse>("POST", "/practice", body));
 export function useTalk(onDelta?: (text: string) => void) {
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
@@ -150,7 +149,15 @@ export function useTalk(onDelta?: (text: string) => void) {
   });
 }
 
-export const useRetryCoaching = () => useAct((id: number) => send<TalkTurn>("POST", `/talk/turn/${id}/coach`));
+/** On-demand turn breakdown (phrasing notes, rewrites, fresh suggestions). */
+export const useCoachTurn = () => useAct((id: number) => send<TalkTurn>("POST", `/talk/turn/${id}/coach`));
+/** Updates the 0–3 active focus expressions carried by an existing thread. */
+export const useUpdateThreadFocus = () =>
+  useAct(({ thread, focusIds }: TalkFocusRequest & { thread: number }) =>
+    send<{ focus: TalkFocusExpression[] }>("PATCH", `/talk/${thread}/focus`, { focusIds }));
+/** Generates or refreshes the end-of-thread review summary, gaps, takeaways, and memo suggestion. */
+export const useReviewThread = () =>
+  useAct((thread: number) => send<{ review: TalkReview }>("POST", `/talk/${thread}/review`));
 /** Forgets a conversation: its turns, not what they left on the timelines. */
 export const useDropThread = () => useAct((thread: number) => send<unknown>("DELETE", `/talk/${thread}`));
 

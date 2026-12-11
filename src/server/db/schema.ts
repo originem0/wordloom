@@ -183,6 +183,7 @@ export const expressions = sqliteTable("expressions", {
   note: text("note"), // the user's own
   status: text("status").notNull().default("seen"), // seen | active | retired
   activeSince: integer("active_since"),
+  snoozedUntil: integer("snoozed_until"),
   nextScene: text("next_scene"), // a cache for the next prompt, not a fact
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
@@ -232,7 +233,13 @@ export const encounters = sqliteTable("encounters", {
 // answered. Private like the expression library. `notes` is kept as the model
 // wrote it once the checks had passed; whatever of it is masked by the time it
 // is read is blanked then, not here.
-export const talkThreads = sqliteTable("talk_threads", { id: integer("id").primaryKey({ autoIncrement: true }) });
+export const talkThreads = sqliteTable("talk_threads", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  focusIds: text("focus_ids", { mode: "json" }).$type<number[] | null>(),
+  reviewJson: text("review_json", { mode: "json" }).$type<import("../../shared/expressions.js").TalkReview | null>(),
+  reviewedAt: integer("reviewed_at"),
+  createdAt: integer("created_at"),
+});
 
 // Receipts retain only a random request identifier after deletion.
 export const talkReceipts = sqliteTable("talk_receipts", { id: text("id").primaryKey() });

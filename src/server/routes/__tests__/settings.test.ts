@@ -1,8 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { Hono } from "hono";
+import { eq } from "drizzle-orm";
 
 // Avoid touching the real sqlite file in tests.
 
+import { db } from "../../db/index.js";
+import { jobs, settings } from "../../db/schema.js";
+import { claimJob, runJob } from "../../services/jobs.js";
 import { settingRoutes } from "../settings.js";
 
 /** What POST /settings/test answers — only as much as the assertions read. */
@@ -253,5 +257,57 @@ describe("settings PUT — masked-literal write guard", () => {
     const { status, body } = await putSetting("explanation_language", "configured");
     expect(status).toBe(200);
     expect(body.ok).toBe(true);
+  });
+});
+
+describe("settings PUT — cancelling stale deep jobs on AI route changes", () => {
+  beforeEach(async () => {
+    await db.delete(jobs);
+    await db.delete(settings);
+  });
+
+  async function putSetting(key: string, value: string) {
+    const app = buildApp();
+    return app.request("/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key, value }),
+    });
+  }
+
+  it("cancels an in-flight deep job when a deep-affecting AI setting changes", async () => {
+    const claimed = await claimJob("deep", "deep:3384", { id: 3384 });
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    const running = runJob(claimed.id, async (signal) => {
+      started();
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      return {};
+    });
+    await ready;
+
+    const res = await putSetting("deep_openai_model", "glm-5.3-flash");
+    expect(res.status).toBe(200);
+    await running;
+
+    const row = await db.select().from(jobs).where(eq(jobs.id, claimed.id)).get();
+    expect(row?.status).toBe("cancelled");
+    expect(row?.workKey).toBeNull();
+    expect(row?.error).toMatch(/AI settings changed/i);
+
+    // Re-claiming immediately creates a fresh job instead of re-attaching to the old one.
+    const next = await claimJob("deep", "deep:3384", { id: 3384 });
+    expect(next.created).toBe(true);
+  });
+
+  it("leaves an active deep job alone when saving unrelated settings or unchanged values", async () => {
+    await putSetting("deep_openai_model", "glm-5.3-flash");
+    const claimed = await claimJob("deep", "deep:3384", { id: 3384 });
+
+    expect((await putSetting("openai_name", "42API")).status).toBe(200);
+    expect((await putSetting("deep_openai_model", "glm-5.3-flash")).status).toBe(200);
+
+    const row = await db.select().from(jobs).where(eq(jobs.id, claimed.id)).get();
+    expect(row?.status).toBe("queued");
   });
 });

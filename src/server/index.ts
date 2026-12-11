@@ -28,6 +28,16 @@ process.on("unhandledRejection", (reason) => {
 const hostname = (process.env.AUTH_TOKEN && process.env.HOST) || "127.0.0.1";
 serve({ fetch: app.fetch, port: Number(process.env.PORT ?? 3001), hostname });
 console.log(`Server running on http://localhost:${process.env.PORT ?? 3001}`);
+const { getEnvProxyStatus } = await import("./services/ai-shared.js");
+const proxyStatus = getEnvProxyStatus();
+if (proxyStatus.configured) {
+  const target = proxyStatus.hostLabel ? ` (${proxyStatus.hostLabel})` : "";
+  if (proxyStatus.enabled) {
+    console.log(`[proxy] Outbound fetch using environment proxy${target}`);
+  } else {
+    console.warn(`[proxy] Detected HTTP(S)_PROXY${target}, but NODE_USE_ENV_PROXY=1 is not set. Start via "pnpm start" / "pnpm dev" or set NODE_USE_ENV_PROXY=1 so AI requests use your proxy.`);
+  }
+}
 if (!process.env.AUTH_TOKEN && process.env.EXPRESSIONS_OPEN_LOCALLY === "1") {
   console.warn("EXPRESSIONS_OPEN_LOCALLY=1: the expression library answers this machine without a login. For trying it out only.");
 }

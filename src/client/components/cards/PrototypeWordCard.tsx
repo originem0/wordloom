@@ -1,6 +1,7 @@
 import { hasDeepData } from "@/shared/card-deep";
 import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
+import { X } from "lucide-react";
 import { useGenerateDeep } from "@/client/hooks/useCards";
 import { AdminOnly } from "@/client/components/auth/AdminOnly";
 import { useReadingStore } from "@/client/store/reading";
@@ -96,11 +97,14 @@ function BoundaryTestItem({ test, seed, onReveal, children }: { test: Normalized
       {!revealed && (
         <fieldset className="test-choices">
           <legend>{test.legacy ? t("你认为这个词适用吗", "Does this word fit?") : t("你会选哪个词", "Which word would you choose?")}</legend>
-          {choices.map((option) => <label key={option.value} className="test-choice">
-            <input type="radio" name={name} value={option.value} checked={choice === option.value} onChange={() => setChoice(option.value)} />
-            <span>{option.label}</span>
-          </label>)}
-          <button type="button" className="reveal-btn" disabled={choice === null} onClick={reveal}>
+          <div className="test-choice-grid">
+            {choices.map((option) => <label key={option.value} className="test-choice">
+              <input type="radio" name={name} value={option.value} checked={choice === option.value} onChange={() => setChoice(option.value)} />
+              <span className="test-choice-indicator" aria-hidden="true" />
+              <span className="test-choice-label">{option.label}</span>
+            </label>)}
+          </div>
+          <button type="button" className="reveal-btn reveal-btn-primary" disabled={choice === null} onClick={reveal}>
             {t("显示答案", "Show answer")}
           </button>
         </fieldset>
@@ -178,6 +182,18 @@ function useCompactCard() {
   return compact;
 }
 
+function ElapsedSeconds() {
+  const [sec, setSec] = useState(0);
+  useEffect(() => {
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      setSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return sec > 0 ? <span className="deep-elapsed">{sec}s</span> : null;
+}
+
 export function PrototypeWordCard({ card, onClose }: { card: Card; onClose?: () => void }) {
   const { t } = useI18n();
   const generateDeep = useGenerateDeep();
@@ -225,207 +241,239 @@ export function PrototypeWordCard({ card, onClose }: { card: Card; onClose?: () 
       </button>
     );
 
+  const usageCount = phrases.length + examples.length;
+
   return (
     <div className="proto-page">
       <div className="card">
-        {/* Close button */}
-        {onClose && (
-          <button
-            type="button"
-            className="close-btn"
-            onClick={onClose}
-            aria-label={t("关闭", "Close")}
-          >
-            ✕
-          </button>
-        )}
-        {/* 1. Word header — single line */}
-        <header className="word-header">
-          <h1>{deepCard.word}</h1>
-          {deepCard.ipa && <span className="ipa">{deepCard.ipa}</span>}
-          <div className="chips">
-            {posLabels.map((p) => (
-              <span key={p} className="chip accent">
-                {p}
-              </span>
-            ))}
-            {deepCard.cefr && <span className="chip">CEFR {deepCard.cefr}</span>}
-            {wordType && <span className="chip">{t(...wordType)}</span>}
-          </div>
-          {/* Leads to the capture box with this word as the focus. Nothing is
-              saved until the admin presses 收下 there. */}
-          <AdminOnly>
-            <Link className="reveal-btn" title={t("收进表达库", "Save to expressions")} to={`/#focus=${encodeURIComponent(deepCard.word)}`}>
-              {t("收", "Save")}
-            </Link>
-          </AdminOnly>
-        </header>
-
-        <CoreImageVisual card={deepCard} />
-
-        {/* Deep layer: missing / loading / error — top-level so it's always visible */}
-        {missingDeep && !generateDeep.isPending && (
-          <div className="deep-missing">
-            <span>{t("这张词卡还没有深度分析。", "This card has no deep analysis yet.")}</span>
+        {/* Sticky top toolbar — unified with ExpressionDetail */}
+        <div className="word-toolbar">
+          <span className="word-toolbar-label">{t("词卡详情", "Word card")}</span>
+          <div className="word-toolbar-actions">
+            {/* Leads to the capture box with this word as the focus. Nothing is
+                saved until the admin presses 收下 there. */}
             <AdminOnly>
+              <Link className="word-save-btn" title={t("收进表达库", "Save to expressions")} to={`/#focus=${encodeURIComponent(deepCard.word)}`}>
+                {t("收", "Save")}
+              </Link>
+            </AdminOnly>
+            {onClose && (
               <button
                 type="button"
-                className="reveal-btn"
-                onClick={() => generateDeep.mutate(card.id)}
+                className="close-btn"
+                onClick={onClose}
+                aria-label={t("关闭", "Close")}
               >
-                {generateDeep.isError ? t("重试", "Retry") : t("生成深度分析", "Generate deep analysis")}
+                <X aria-hidden="true" size={18} />
               </button>
-            </AdminOnly>
+            )}
           </div>
-        )}
+        </div>
 
-        {generateDeep.isPending && (
-          <div className="deep-loading">
-            <span className="deep-spinner" />
-            {t("正在生成深度分析…", "Generating deep analysis…")}
-          </div>
-        )}
-
-        {generateDeep.isError && (
-          <div className="deep-error">
-            {t("深度分析生成失败：", "Deep analysis failed: ")}{errorMessage(generateDeep.error)}
-          </div>
-        )}
-
-        {/* 3. Etymology */}
-        {deepCard.etymology && (
-          <section className="etymology">
-            <h2>{t("词根词源", "Etymology")}</h2>
-            <p>{deepCard.etymology}</p>
-            {evolutionChain && evolutionChain.length > 0 && (
-              <div className="evolution-chain">
-                {evolutionChain.map((stage, i) => (
-                  <span key={i}>
-                    {i > 0 && <span className="arrow">→</span>}
-                    <span className="stage">{stage}</span>
+        <div className="card-body">
+          {/* 1. Word header — single line */}
+          <header className="word-header">
+            <div className="word-header-main">
+              <h1>{deepCard.word}</h1>
+              {deepCard.ipa && <span className="ipa">{deepCard.ipa}</span>}
+            </div>
+            {(posLabels.length > 0 || deepCard.cefr || wordType) && (
+              <div className="chips">
+                {posLabels.map((p) => (
+                  <span key={p} className="chip accent">
+                    {p}
                   </span>
                 ))}
+                {deepCard.cefr && <span className="chip">CEFR {deepCard.cefr}</span>}
+                {wordType && <span className="chip">{t(...wordType)}</span>}
               </div>
             )}
-          </section>
-        )}
+          </header>
 
-        {/* 4. Boundary tests — answered before the comparison that explains them */}
-        {tests.length > 0 && (
-          <BoundaryTests tests={tests} cardId={deepCard.id} onAnswer={() => setFamilyOpen((open) => open ?? true)} />
-        )}
+          <CoreImageVisual card={deepCard} />
 
-        {/* 5. Family comparison. Its typical scenes are the scenes the tests
-            ask about, so it stays folded until a first answer is in; a card
-            with no tests opens with it. */}
-        {family.length > 0 && (
-          <details className="tests-toggle" open={familyOpen ?? tests.length === 0} onToggle={(event) => setFamilyOpen(event.currentTarget.open)}>
-            <summary className="tests-summary">
-              <span className="chevron">&#9654;</span> {t("家族对比", "Family comparison")}
-            </summary>
-            <div className="tests-body">
-              {schema?.familyAxes && <p className="family-line"><span>{t("区分轴", "Axes")}</span>{schema.familyAxes}</p>}
-              {schema?.familyChoiceRule && <p className="family-line"><span>{t("怎么选", "How to choose")}</span>{schema.familyChoiceRule}</p>}
-              {noteLines.length > 0 && (
-                <ul className="boundary-note">
-                  {noteLines.map((line, i) => <li key={i}>{line}</li>)}
-                </ul>
-              )}
-              {compact ? <div className="family-cards">
-                {family.map((entry) => <article key={entry.word} className={entry.word.toLowerCase() === deepCard.word.toLowerCase() ? "highlight" : ""}>
-                  <h3>{familyWord(entry)}</h3>
-                  <p>{entry.distinction}</p>
-                  {entry.register && <p className="family-line"><span>{t("语域", "Register")}</span>{entry.register}</p>}
-                  {entry.typicalScene && <p className="family-line"><span>{t("场景", "Scene")}</span>{entry.typicalScene}</p>}
-                </article>)}
-              </div> : <div className="table-scroll">
-                <table className="family-table">
-                  <thead>
-                    <tr>
-                      <th>{t("词", "Word")}</th>
-                      <th>{t("核心区别", "Key distinction")}</th>
-                      <th>{t("情感 / 语域", "Tone / register")}</th>
-                      <th>{t("典型场景", "Typical scene")}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {family.map((entry) => (
-                      <tr
-                        key={entry.word}
-                        className={
-                          entry.word.toLowerCase() === deepCard.word.toLowerCase()
-                            ? "highlight"
-                            : ""
-                        }
-                      >
-                        <td className="word-col">{familyWord(entry)}</td>
-                        <td>{entry.distinction}</td>
-                        <td>{entry.register}</td>
-                        <td>{entry.typicalScene}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>}
+          {/* Deep layer: missing / loading / error — top-level so it's always visible */}
+          {missingDeep && !generateDeep.isPending && (
+            <div className="deep-missing">
+              <span>{t("这张词卡还没有深度分析。", "This card has no deep analysis yet.")}</span>
+              <AdminOnly>
+                <button
+                  type="button"
+                  className="reveal-btn"
+                  onClick={() => generateDeep.mutate(card.id)}
+                >
+                  {generateDeep.isError ? t("重试", "Retry") : t("生成深度分析", "Generate deep analysis")}
+                </button>
+              </AdminOnly>
             </div>
-          </details>
-        )}
+          )}
 
-        <AdminOnly>
-          <OwnSentencesSection key={deepCard.id} word={deepCard.word} pos={deepCard.pos} />
-        </AdminOnly>
-
-        {/* 7. Collocations and examples — folded: the top of the card stays
-            with the image, and usage is one tap away. */}
-        {(phrases.length > 0 || examples.length > 0 || antonyms.length > 0 || minPair) && (
-          <details className="tests-toggle">
-            <summary className="tests-summary">
-              <span className="chevron">&#9654;</span> {t("搭配与例句", "Collocations and examples")}
-            </summary>
-            <div className="tests-body">
-              {phrases.length > 0 && (
-                <ul className="usage-phrases">
-                  {phrases.map((phrase) => <li key={phrase}>{phrase}</li>)}
-                </ul>
+          {generateDeep.isPending && (
+            <div className="deep-loading">
+              <span className="deep-spinner" />
+              <span>{t("正在生成深度分析…", "Generating deep analysis…")}</span>
+              <ElapsedSeconds />
+              {generateDeep.cancel && (
+                <AdminOnly>
+                  <button
+                    type="button"
+                    className="reveal-btn deep-cancel-btn"
+                    disabled={!generateDeep.canCancel || generateDeep.isCancelling}
+                    onClick={() => void generateDeep.cancel?.()}
+                  >
+                    {generateDeep.isCancelling ? t("取消中…", "Cancelling…") : t("取消", "Cancel")}
+                  </button>
+                </AdminOnly>
               )}
-              {examples.map((example, i) => (
-                <div key={i} className="usage-example">
-                  <p>{example.sentence}</p>
-                  {example.translation && <p className="usage-translation">{example.translation}</p>}
+            </div>
+          )}
+
+          {generateDeep.isError && (
+            <div className="deep-error">
+              {t("深度分析生成失败：", "Deep analysis failed: ")}{errorMessage(generateDeep.error)}
+            </div>
+          )}
+
+          {/* 3. Etymology */}
+          {deepCard.etymology && (
+            <section className="etymology">
+              <h2>{t("词根词源", "Etymology")}</h2>
+              <p>{deepCard.etymology}</p>
+              {evolutionChain && evolutionChain.length > 0 && (
+                <div className="evolution-chain">
+                  {evolutionChain.map((stage, i) => (
+                    <span key={i} className="evolution-step">
+                      {i > 0 && <span className="arrow" aria-hidden="true">→</span>}
+                      <span className="stage">{stage}</span>
+                    </span>
+                  ))}
                 </div>
-              ))}
-              {minPair && <p className="family-line"><span>{t("易混", "Often confused")}</span>{minPair}</p>}
-              {antonyms.length > 0 && <p className="family-line"><span>{t("反义", "Opposites")}</span>{antonyms.join(" · ")}</p>}
-            </div>
-          </details>
-        )}
+              )}
+            </section>
+          )}
 
-        {/* 8. Scene activation — collapsible */}
-        {scenes.length > 0 && (
-          <details className="tests-toggle">
-            <summary className="tests-summary">
-              <span className="chevron">&#9654;</span> {t("场景激活", "Frame activation")}
-            </summary>
-            <div className="tests-body">
-              {scenes.map((scene, i) => (
-                <div key={i} className="scene">
-                  <h3>{scene.title}</h3>
-                  <p>{scene.description}</p>
-                  <p className="scene-example">
-                    <BoldMarkup text={scene.example} />
-                  </p>
-                  {scene.associatedWords?.length > 0 && (
-                    <div className="associated-words">
-                      {scene.associatedWords.map((w) => (
-                        <span key={w}>{w}</span>
-                      ))}
-                    </div>
+          {/* 4. Boundary tests — answered before the comparison that explains them */}
+          {tests.length > 0 && (
+            <BoundaryTests tests={tests} cardId={deepCard.id} onAnswer={() => setFamilyOpen((open) => open ?? true)} />
+          )}
+
+          <div className="word-disclosures">
+            {/* 5. Family comparison. Its typical scenes are the scenes the tests
+                ask about, so it stays folded until a first answer is in; a card
+                with no tests opens with it. */}
+            {family.length > 0 && (
+              <details className="tests-toggle" open={familyOpen ?? tests.length === 0} onToggle={(event) => setFamilyOpen(event.currentTarget.open)}>
+                <summary className="tests-summary">
+                  <span className="tests-title">{t("家族对比", "Family comparison")}</span>
+                  <span className="tests-count">{t(`${family.length} 词`, `${family.length}`)}</span>
+                </summary>
+                <div className="tests-body">
+                  {schema?.familyAxes && <p className="family-line"><span>{t("区分轴", "Axes")}</span>{schema.familyAxes}</p>}
+                  {schema?.familyChoiceRule && <p className="family-line"><span>{t("怎么选", "How to choose")}</span>{schema.familyChoiceRule}</p>}
+                  {noteLines.length > 0 && (
+                    <ul className="boundary-note">
+                      {noteLines.map((line, i) => <li key={i}>{line}</li>)}
+                    </ul>
                   )}
+                  {compact ? <div className="family-cards">
+                    {family.map((entry) => <article key={entry.word} className={entry.word.toLowerCase() === deepCard.word.toLowerCase() ? "highlight" : ""}>
+                      <h3>{familyWord(entry)}</h3>
+                      <p>{entry.distinction}</p>
+                      {entry.register && <p className="family-line"><span>{t("语域", "Register")}</span>{entry.register}</p>}
+                      {entry.typicalScene && <p className="family-line"><span>{t("场景", "Scene")}</span>{entry.typicalScene}</p>}
+                    </article>)}
+                  </div> : <div className="table-scroll">
+                    <table className="family-table">
+                      <thead>
+                        <tr>
+                          <th>{t("词", "Word")}</th>
+                          <th>{t("核心区别", "Key distinction")}</th>
+                          <th>{t("情感 / 语域", "Tone / register")}</th>
+                          <th>{t("典型场景", "Typical scene")}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {family.map((entry) => (
+                          <tr
+                            key={entry.word}
+                            className={
+                              entry.word.toLowerCase() === deepCard.word.toLowerCase()
+                                ? "highlight"
+                                : ""
+                            }
+                          >
+                            <td className="word-col">{familyWord(entry)}</td>
+                            <td>{entry.distinction}</td>
+                            <td>{entry.register}</td>
+                            <td>{entry.typicalScene}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>}
                 </div>
-              ))}
-            </div>
-          </details>
-        )}
+              </details>
+            )}
+
+            <AdminOnly>
+              <OwnSentencesSection key={deepCard.id} word={deepCard.word} pos={deepCard.pos} />
+            </AdminOnly>
+
+            {/* 7. Collocations and examples — folded: the top of the card stays
+                with the image, and usage is one tap away. */}
+            {(phrases.length > 0 || examples.length > 0 || antonyms.length > 0 || minPair) && (
+              <details className="tests-toggle">
+                <summary className="tests-summary">
+                  <span className="tests-title">{t("搭配与例句", "Collocations and examples")}</span>
+                  {usageCount > 0 && <span className="tests-count">{t(`${usageCount} 项`, `${usageCount}`)}</span>}
+                </summary>
+                <div className="tests-body">
+                  {phrases.length > 0 && (
+                    <ul className="usage-phrases">
+                      {phrases.map((phrase) => <li key={phrase}>{phrase}</li>)}
+                    </ul>
+                  )}
+                  {examples.map((example, i) => (
+                    <div key={i} className="usage-example">
+                      <p>{example.sentence}</p>
+                      {example.translation && <p className="usage-translation">{example.translation}</p>}
+                    </div>
+                  ))}
+                  {minPair && <p className="family-line"><span>{t("易混", "Often confused")}</span>{minPair}</p>}
+                  {antonyms.length > 0 && <p className="family-line"><span>{t("反义", "Opposites")}</span>{antonyms.join(" · ")}</p>}
+                </div>
+              </details>
+            )}
+
+            {/* 8. Scene activation — collapsible */}
+            {scenes.length > 0 && (
+              <details className="tests-toggle">
+                <summary className="tests-summary">
+                  <span className="tests-title">{t("场景激活", "Frame activation")}</span>
+                  <span className="tests-count">{t(`${scenes.length} 个场景`, `${scenes.length}`)}</span>
+                </summary>
+                <div className="tests-body">
+                  {scenes.map((scene, i) => (
+                    <div key={i} className="scene">
+                      <h3>{scene.title}</h3>
+                      <p>{scene.description}</p>
+                      <p className="scene-example">
+                        <BoldMarkup text={scene.example} />
+                      </p>
+                      {scene.associatedWords?.length > 0 && (
+                        <div className="associated-words">
+                          {scene.associatedWords.map((w) => (
+                            <span key={w}>{w}</span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+          </div>
+        </div>
       </div>
     </div>
   );

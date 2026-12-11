@@ -43,13 +43,15 @@ const setLanguage = (language: "zh-CN" | "en") => act(() => { useAppStore.getSta
 
 describe("interface language and AI explanation language", () => {
   it("shows the server's original prompts for the selected conversation step", async () => {
-    vi.mocked(fetch).mockResolvedValue(Response.json({ reply: "Exact reply prompt", coach: "Exact coach prompt", combined: "Exact combined prompt" }));
+    vi.mocked(fetch).mockResolvedValue(Response.json({ reply: "Exact reply prompt", coach: "Exact coach prompt", review: "Exact review prompt" }));
     render(<MemoryRouter><QueryClientProvider client={new QueryClient()}><SettingsPage /></QueryClientProvider></MemoryRouter>);
     expect(fetch).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("对谈提示词"));
     await screen.findByText("Exact reply prompt");
     fireEvent.change(screen.getByRole("combobox", { name: "生成步骤" }), { target: { value: "coach" } });
     expect(screen.getByText("Exact coach prompt")).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("combobox", { name: "生成步骤" }), { target: { value: "review" } });
+    expect(screen.getByText("Exact review prompt")).toBeInTheDocument();
     expect(save).not.toHaveBeenCalled();
   });
 
@@ -111,7 +113,7 @@ describe("AI provider labels and callbacks", () => {
     vi.mocked(fetch).mockResolvedValue(Response.json({ coda: ["astra", "marlu"], mist: ["astra", "summit"] }));
     render(<QueryClientProvider client={new QueryClient()}><AIProvidersPage /></QueryClientProvider>);
     expect(screen.getByRole("heading", { name: "AI 配置" })).toBeInTheDocument();
-    fireEvent.change(screen.getByRole("textbox", { name: "Gemini 基础地址" }), { target: { value: "https://typing.example" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "中转站 1 基础地址" }), { target: { value: "https://typing.example" } });
     setLanguage("en");
     expect(screen.getByRole("heading", { name: "AI Providers" })).toBeInTheDocument();
     fireEvent.click(screen.getByText("Voice & preview"));
@@ -124,7 +126,7 @@ describe("AI provider labels and callbacks", () => {
     expect(screen.queryByRole("option", { name: "Marlu" })).not.toBeInTheDocument();
     expect(screen.getByRole("option", { name: "Summit" })).toBeInTheDocument();
     fireEvent.change(screen.getByRole("combobox", { name: "Rime Model" }), { target: { value: "coda" } });
-    expect(screen.getByRole("textbox", { name: "Gemini Base URL" })).toHaveValue("https://typing.example");
+    expect(screen.getByRole("textbox", { name: "Relay 1 Base URL" })).toHaveValue("https://typing.example");
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith("AI provider settings saved"));
     expect(save.mock.calls).toEqual([[{ expectedRevision: "", changes: [{ key: "gemini_base_url", value: "https://typing.example" }] }]]);
@@ -136,13 +138,13 @@ describe("AI provider labels and callbacks", () => {
     let finish!: (response: Response) => void;
     vi.mocked(fetch).mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
     render(<AIProvidersPage />);
-    fireEvent.click(screen.getAllByRole("button", { name: "识别并验证" })[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: "拉取模型" })[0]);
     await waitFor(() => expect(fetch).toHaveBeenCalledOnce());
-    expect(screen.getByRole("button", { name: "正在识别…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "正在拉取…" })).toBeDisabled();
     setLanguage("en");
-    expect(screen.getByRole("button", { name: "Detecting…" })).toBeDisabled();
-    await act(async () => { finish(new Response(JSON.stringify({ ok: true, result: { models: ["gemini-x"] } }))); });
-    expect(toast.success).toHaveBeenCalledWith("1 model verified");
+    expect(screen.getByRole("button", { name: "Fetching…" })).toBeDisabled();
+    await act(async () => { finish(new Response(JSON.stringify({ ok: true, result: { models: ["gemini-x"], allModels: ["gemini-x"], verified: false } }))); });
+    expect(toast.success).toHaveBeenCalledWith("Relay 1: loaded 1 model");
     expect(screen.getByText("1 detected")).toBeInTheDocument();
   });
 
@@ -153,7 +155,14 @@ describe("AI provider labels and callbacks", () => {
     await waitFor(() => expect(fetch).toHaveBeenCalledOnce());
     const [url, init] = vi.mocked(fetch).mock.calls[0];
     expect(url).toBe("/api/settings/test");
-    expect(JSON.parse(String(init?.body))).toEqual({ target: "cardsModel", model: "deepseek-chat", provider: "openai", baseUrl: "https://gw.example/v1" });
+    expect(JSON.parse(String(init?.body))).toEqual({
+      target: "cardsModel",
+      model: "deepseek-chat",
+      provider: "openai",
+      slot: "openai",
+      protocol: "openai",
+      baseUrl: "https://gw.example/v1",
+    });
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith("表达：deepseek-chat 已通过 12ms"));
   });
 });

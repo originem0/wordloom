@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { db } from "../../db/index.js";
 import { jobs } from "../../db/schema.js";
-import { createJob, claimJob, runJob, failOrphanedJobs, setJobCancelled, setJobRunning } from "../jobs.js";
+import { createJob, claimJob, runJob, failOrphanedJobs, setJobCancelled, setJobRunning, cancelActiveJobs } from "../jobs.js";
 
 async function read(id: string) {
   const row = await db.select().from(jobs).where(eq(jobs.id, id)).get();
@@ -147,5 +147,42 @@ describe("failOrphanedJobs", () => {
     expect(await failOrphanedJobs()).toBe(0);
     expect((await read(done)).status).toBe("done");
     expect((await read(cancelled)).status).toBe("cancelled");
+  });
+});
+
+describe("cancelActiveJobs", () => {
+  it("cancels active deep jobs, aborts their signals, frees workKeys, and leaves card jobs untouched", async () => {
+    const deep = await claimJob("deep", "deep:42", { id: 42 });
+    const batch = await claimJob("deep-batch", "deep-batch", {});
+    const cardsJob = await createJob("cards", { words: ["hitch"] });
+
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    let aborted = false;
+    const running = runJob(deep.id, async (signal) => {
+      started();
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => { aborted = true; resolve(); }, { once: true }),
+      );
+      return {};
+    });
+    await ready;
+
+    const count = await cancelActiveJobs(["deep", "deep-batch"], "Cancelled because AI settings changed");
+    await running;
+
+    expect(count).toBe(2);
+    expect(aborted).toBe(true);
+    const deepRow = await read(deep.id);
+    expect(deepRow.status).toBe("cancelled");
+    expect(deepRow.workKey).toBeNull();
+    expect(deepRow.error).toBe("Cancelled because AI settings changed");
+    expect((await read(batch.id)).status).toBe("cancelled");
+    expect((await read(cardsJob)).status).toBe("queued");
+
+    // Freed workKey allows an immediate fresh claim for the same card.
+    const next = await claimJob("deep", "deep:42", { id: 42 });
+    expect(next.created).toBe(true);
+    expect(next.id).not.toBe(deep.id);
   });
 });

@@ -139,6 +139,29 @@ export async function setJobCancelled(jobId: string) {
 }
 
 /**
+ * Cancels every queued/running job of the given types, releasing their dedup
+ * workKeys and aborting their upstream HTTP requests so subsequent retries
+ * immediately run with newly saved settings.
+ */
+export async function cancelActiveJobs(types: JobType[], reason?: string): Promise<number> {
+  if (types.length === 0) return 0;
+  const ts = now();
+  const stopped = await db
+    .update(jobs)
+    .set({
+      status: "cancelled",
+      workKey: null,
+      error: reason ?? null,
+      updatedAt: ts,
+      completedAt: ts,
+    })
+    .where(and(inArray(jobs.type, types), inArray(jobs.status, ACTIVE)))
+    .returning({ id: jobs.id });
+  for (const job of stopped) controllers.get(job.id)?.abort();
+  return stopped.length;
+}
+
+/**
  * Runs a job's work and records the outcome. Never rejects.
  *
  * Routes fire this with `void runJob(...)` after answering 202, so a rejection

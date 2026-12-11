@@ -6,9 +6,8 @@ import { Button } from "@/client/components/ui/button";
 import { Input } from "@/client/components/ui/input";
 import { useIsAdmin } from "@/client/hooks/useAuth";
 import { useExpressions, useGlossWatch } from "@/client/hooks/useExpressions";
-import { useSettings } from "@/client/hooks/useSettings";
 import { ApiError } from "@/client/lib/api";
-import { DRAFT_SETTING_KEY, type ExpressionSummary } from "@/shared/expressions";
+import type { ExpressionSummary } from "@/shared/expressions";
 import { CaptureBox } from "./CaptureBox";
 import { ExpressionDetailDialog, Marked } from "./ExpressionDetail";
 import { StatsLine } from "./StatsLine";
@@ -21,7 +20,7 @@ import { PaginationControls } from "@/client/components/ui/pagination-controls";
 
 // 全部 leaves out only what was put away, and comes first: an entry just saved
 // or just moved to the other layer is then still on top of what is shown.
-const LAYERS = [["all", "全部", "All"], ["active", "想用", "To use"], ["seen", "见过", "Seen"], ["retired", "已收起", "Archived"]] as const;
+const LAYERS = [["all", "全部", "All"], ["active", "在练", "Practicing"], ["seen", "见过", "Seen"], ["retired", "已收起", "Archived"]] as const;
 const PAGE_SIZE = 20;
 const NO_EXPRESSIONS: ExpressionSummary[] = [];
 
@@ -52,38 +51,28 @@ function ExpressionsInner() {
   const captureStart = useRef<HTMLDivElement>(null);
   useReadingPosition("expressions", !!list.data);
 
-  // 帮我起草 is on once it was switched on in Settings, or by itself under the
-  // rule written down before launch: two weeks in, twenty or more kept in 见过
-  // and fewer than five moved to 想用. Counted when the page reads the list.
-  const settings = useSettings({ enabled: isAdmin });
-  const [now] = useState(Date.now);
-  const inLayer = (status: string) => all.filter((e) => e.status === status).length;
-  const draft =
-    settings.data?.[DRAFT_SETTING_KEY] === "1" ||
-    (all.some((e) => now - e.createdAt >= 14 * 86_400_000) && inLayer("seen") >= 20 && inLayer("active") < 5);
-
   // Filtered here: the library stays in the hundreds, and a search term sent
   // to the server would be private text in a URL.
   const needle = query.trim().toLowerCase();
   const shown = useMemo(() => all.filter(
     (e) =>
       (layer === "all" ? e.status !== "retired" : e.status === layer) &&
-      (!needle || [e.text, e.focus, e.intent, e.sourceTitle].some((field) => field?.toLowerCase().includes(needle))),
+      (!needle || [e.text, e.focus, e.intent, e.aiIntent, e.sourceTitle].some((field) => field?.toLowerCase().includes(needle))),
   ), [all, layer, needle]);
+
   // A layer change or an archive can remove the last page. Clamp before
   // slicing, so a populated library never briefly presents an empty page.
   const pages = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
   const page = Math.min(savedPage, pages);
-  // Remember the clamped page too: a later insertion must not jump back to
-  // a page that disappeared when its last entry was archived.
   useEffect(() => {
     if (list.data && savedPage > pages) setPage(pages);
   }, [list.data, savedPage, pages, setPage]);
   const visible = shown.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+
   const starter = all.find((entry) => entry.status === "seen");
   const chooseSaved = starter ? () => {
     opener.current = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
-    setFocusCue(true);
+    setFocusCue(false);
     setQuery("");
     setLayer("seen");
     setOpenId(starter.id);
@@ -150,12 +139,14 @@ function ExpressionsInner() {
                 <li key={e.id}>
                   <button type="button" className="block w-full rounded-lg border bg-card p-4 text-left shadow-sm transition-shadow hover:shadow-md" onClick={(ev) => { opener.current = ev.currentTarget; setFocusCue(false); setOpenId(e.id); }}>
                     <span className="line-clamp-3 whitespace-pre-line text-sm">
-                      <Marked text={titleOf(e)} mark={e.text ? e.focus : null} />
+                      <Marked text={titleOf(e)} mark={e.focus} />
                     </span>
-                    {/* What the timeline says of the entry, in words: no level, no due date, nothing to keep score with. */}
                     <span className="mt-1 block text-xs text-muted-foreground">
                       {[
-                        e.status === "active" && t("想用", "To use"), e.queued && t("排队中", "Queued"), e.graduated && t("已毕业", "Graduated"), e.produced && t("用出过", "Used before"),
+                        e.status === "active" && !e.graduated && t("在练", "Practicing"),
+                        e.due && t("待练", "Due"),
+                        e.graduated && t("已掌握", "Mastered"),
+                        e.produced && t("用出过", "Produced"),
                         sourceLabel(e.sourceType), e.sourceTitle, day(e.occurredAt ?? e.createdAt), glossing === e.id && t("补注中", "Annotating"),
                       ].filter(Boolean).join(" · ")}
                     </span>
@@ -165,7 +156,7 @@ function ExpressionsInner() {
             </ul>
             <PaginationControls page={page} total={shown.length} pageSize={PAGE_SIZE} noun={t("条", "expressions")} label={t("表达分页", "Expression pages")} onChange={changePage} />
           </section>
-          <ExpressionDetailDialog id={isAdmin ? selectedId : null} glossing={glossing === selectedId} draft={draft} focusCue={linkedId === null && focusCue} onClose={closeDetail} onCloseAutoFocus={(ev) => {
+          <ExpressionDetailDialog id={isAdmin ? selectedId : null} glossing={glossing === selectedId} focusCue={linkedId === null && focusCue} onClose={closeDetail} onCloseAutoFocus={(ev) => {
             // These buttons are not Radix Triggers. Return to the opener, or to
             // the list when deleting or filtering has removed that button.
             ev.preventDefault();

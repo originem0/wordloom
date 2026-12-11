@@ -62,12 +62,12 @@ describe("the Expressions route", () => {
     const expressions = row("Expressions");
     expect(expressions.runsOn.getByText(/Empty fields inherit the Cards route/)).toBeInTheDocument();
     expect(expressions.provider).toHaveValue("");
-    expect(expressions.runsOn.getByText("openai")).toBeInTheDocument();
+    expect(expressions.runsOn.getByText("Relay 2")).toBeInTheDocument();
     expect(expressions.runsOn.getByText("deepseek-chat")).toBeInTheDocument();
 
     // It follows the Cards row as that is edited, before anything is saved.
     fireEvent.change(row("Cards").provider, { target: { value: "gemini" } });
-    expect(row("Expressions").runsOn.getByText("gemini")).toBeInTheDocument();
+    expect(row("Expressions").runsOn.getByText("Relay 1")).toBeInTheDocument();
     expect(row("Expressions").runsOn.getByText("gemini-2.5-flash")).toBeInTheDocument();
   });
 
@@ -96,7 +96,7 @@ describe("the Expressions route", () => {
     renderPage(CARDS_ON_A_GATEWAY);
     fireEvent.change(row("Expressions").provider, { target: { value: "gemini" } });
     fireEvent.change(row("Expressions").primaryModel, { target: { value: "gemini-2.5-pro" } });
-    expect(row("Expressions").runsOn.getByText("gemini")).toBeInTheDocument();
+    expect(row("Expressions").runsOn.getByText("Relay 1")).toBeInTheDocument();
     expect(row("Expressions").runsOn.getByText("gemini-2.5-pro")).toBeInTheDocument();
     // The Cards row is not touched by it.
     expect(row("Cards").runsOn.getByText("deepseek-chat")).toBeInTheDocument();
@@ -118,6 +118,8 @@ describe("the Expressions route", () => {
       target: "cardsModel",
       model: "deepseek-chat",
       provider: "openai",
+      slot: "openai",
+      protocol: "openai",
       baseUrl: "https://gw.example.com/v1",
     });
   });

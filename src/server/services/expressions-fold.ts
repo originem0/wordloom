@@ -4,8 +4,8 @@
 // migration and re-judges the whole history at once.
 
 const DAY = 86_400_000;
-// Lower bound (days) before the k-th promotion; after the fifth, graduated.
-const INTERVAL_DAYS = [1, 3, 7, 14, 30];
+// Spacing intervals (days) after each independent promotion; 4 promotions graduate.
+const INTERVAL_DAYS = [1, 3, 7, 21];
 const GRADUATED = INTERVAL_DAYS.length;
 
 export interface TimelineRow {
@@ -24,88 +24,71 @@ export interface TimelineRow {
 
 export interface Folded {
   level: number;
-  /** Passes that counted. "用出过" means promotions > 0. */
+  /** Independent passes or spontaneous uses that advanced the spacing level. */
   promotions: number;
   graduated: boolean;
-  /** Earliest moment the entry may be tested; Infinity = never. */
+  /** Earliest moment the entry is due for practice; Infinity = never. */
   dueAt: number;
-  /** Last moment the English was on screen. */
-  answerSeenAt: number;
+  /** Number of times spontaneously used in conversation (`kind === "used"`). */
+  usedInTalk: number;
 }
 
 /**
- * @param rows        one expression's encounters, in any order
- * @param activeSince expressions.active_since; null while the entry is in the 见过 layer
+ * Folds an expression's timeline into its spacing state.
+ *
+ * Rules (v4):
+ * - Reading (`met`, `looked_up`, `reveal`) and failed or revealed warm-up attempts
+ *   NEVER drop level or impose cool-down penalties.
+ * - Newly active expressions (`level === 0`) are immediately due (`dueAt = activeSince`)
+ *   so the learner can practice right away without artificial lock-out friction.
+ * - Independent passes (`attempt` with `outcome === "pass"` and `cue !== "revealed"`)
+ *   and spontaneous conversation uses (`kind === "used"`) advance the level when
+ *   `t >= dueFor(t)` and schedule the next review at +1d, +3d, +7d (4th graduates).
+ * - `snoozedUntil` postpones `dueAt` for upcoming prompts without disqualifying
+ *   voluntary practice or spontaneous use.
+ *
+ * @param rows         one expression's encounters, in any order
+ * @param activeSince  expressions.active_since; null while outside the active layer
+ * @param snoozedUntil optional manual postpone timestamp (ms)
  */
-export function foldTimeline(rows: TimelineRow[], activeSince: number | null): Folded {
+export function foldTimeline(
+  rows: TimelineRow[],
+  activeSince: number | null,
+  snoozedUntil: number | null = null,
+): Folded {
   let level = 0;
   let promotions = 0;
-  let earliestAt = -Infinity; // set by the last promotion or demotion
-  let answerSeenAt = -Infinity;
-  const seen = (t: number) => {
-    if (t > answerSeenAt) answerSeenAt = t;
-  };
-  const dropTo = (next: number, t: number) => {
-    level = next;
-    earliestAt = t + DAY;
-  };
-  // (Re)entering the 想用 layer restarts the 24h clock, but only for attempts
-  // made after it: leaving and re-entering is not on the timeline, so older
-  // attempts keep the verdict they earned.
-  const dueFor = (t: number, entered: number | null) =>
-    Math.max(
-      earliestAt,
-      answerSeenAt + DAY,
-      entered != null && t >= entered ? entered + INTERVAL_DAYS[0] * DAY : -Infinity,
-    );
+  let usedInTalk = 0;
+  let earliestAt = -Infinity;
 
-  // An answer seen on Friday cannot disqualify a sentence written on Thursday.
-  const sightings = rows.flatMap((r) => {
-    if (r.kind !== "attempt" || r.outcome == null) return [];
-    const times = r.shownAt ?? (r.cue !== "none" || r.outcome === "pass" || r.modelOutcome != null ? [r.judgedAt ?? r.createdAt] : []);
-    return times.map((createdAt) => ({ ...r, kind: "shown", createdAt }));
-  });
-  const ordered = [...rows, ...sightings].sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
+  const dueFor = (t: number, entered: number | null) =>
+    Math.max(earliestAt, entered != null && t >= entered ? entered : -Infinity);
+
+  const promote = (t: number, entered: number | null) => {
+    if (level < GRADUATED && t >= dueFor(t, entered)) {
+      level += 1;
+      promotions += 1;
+      earliestAt = level < GRADUATED ? t + INTERVAL_DAYS[level - 1] * DAY : Infinity;
+    }
+  };
+
+  const ordered = [...rows].sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
   for (const r of ordered) {
     const t = r.createdAt;
-    if (r.kind === "met" || r.kind === "used" || r.kind === "shown") {
-      seen(t);
+    const entered = r.activeAtAttempt === undefined ? activeSince : r.activeAtAttempt;
+    if (r.kind === "used") {
+      usedInTalk += 1;
+      promote(t, entered);
       continue;
     }
-    if (r.kind === "looked_up") {
-      if (r.cue !== "masked") seen(t);
-      continue;
+    if (r.kind !== "attempt" || r.outcome == null) continue;
+    if (r.outcome === "pass" && r.cue !== "revealed") {
+      promote(t, entered);
     }
-    if (r.kind === "reveal") {
-      // Any cue but "masked" is the level the user gave up at inside 试一条.
-      if (r.cue !== "masked") dropTo(0, t);
-      seen(t);
-      continue;
-    }
-    if (r.kind !== "attempt" || r.outcome == null) continue; // not judged yet: no effect at all
-    const pass = r.outcome === "pass";
-    if (r.cue === "none" || r.cue === "need") {
-      if (pass) {
-        // A pass that came too early stays on the timeline and changes nothing.
-        if (level < GRADUATED && t >= dueFor(t, r.activeAtAttempt === undefined ? activeSince : r.activeAtAttempt)) {
-          level += 1;
-          promotions += 1;
-          earliestAt = level < GRADUATED ? t + INTERVAL_DAYS[level] * DAY : Infinity;
-        }
-      } else if (r.cue === "need") {
-        dropTo(0, t);
-      }
-      // none + fail: recorded, neutral
-    } else if (r.cue === "scene") {
-      dropTo(pass ? Math.max(0, level - 1) : 0, t);
-    }
-    // cue "revealed": no level change either way.
   }
 
   const graduated = level >= GRADUATED;
-  const dueAt =
-    graduated || activeSince == null
-      ? Infinity
-      : Math.max(earliestAt, answerSeenAt + DAY, activeSince + INTERVAL_DAYS[0] * DAY);
-  return { level, promotions, graduated, dueAt, answerSeenAt };
+  const baseDueAt = graduated || activeSince == null ? Infinity : Math.max(earliestAt, activeSince);
+  const dueAt = graduated || activeSince == null ? Infinity : Math.max(baseDueAt, snoozedUntil ?? -Infinity);
+  return { level, promotions, graduated, dueAt, usedInTalk };
 }

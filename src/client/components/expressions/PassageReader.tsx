@@ -131,8 +131,8 @@ function PassageEditor({ text, edit, save, finish, busy, dirtyRef }: {
   </fieldset>;
 }
 
-export function PassageReader({ text, notes, preferred, children, save, busy, onEditing, dirtyRef, noteAction }: {
-  text: string; notes: PassageNote[]; preferred?: PassageRange; children: ReactNode; save?: SaveNote; busy: boolean; onEditing: (value: boolean) => void; dirtyRef: RefObject<boolean>; noteAction?: ReactNode;
+export function PassageReader({ text, notes, preferred, children, save, busy, onEditing, dirtyRef, noteAction, onUseAsFocus }: {
+  text: string; notes: PassageNote[]; preferred?: PassageRange; children: ReactNode; save?: SaveNote; busy: boolean; onEditing: (value: boolean) => void; dirtyRef: RefObject<boolean>; noteAction?: ReactNode; onUseAsFocus?: (range: PassageRange, spanText: string) => void;
 }) {
   const { t } = useI18n();
   const panelId = useId();
@@ -189,6 +189,11 @@ export function PassageReader({ text, notes, preferred, children, save, busy, on
         <div className="passage-margin-heading">
           <span>{t("片段批注", "Passage note")}</span>
           {save && <div className="passage-actions">
+            {onUseAsFocus && text.slice(active.start, active.end).length <= EXPRESSION_LIMITS.focus && !(preferred && active.start === preferred.start && active.end === preferred.end) && (
+              <button type="button" disabled={busy} className="passage-link" onClick={() => onUseAsFocus({ start: active.start, end: active.end }, text.slice(active.start, active.end))}>
+                {t("设为练习焦点", "Set as focus")}
+              </button>
+            )}
             <button type="button" disabled={busy} className="passage-link" aria-label={t("编辑批注", "Edit passage note")} onClick={() => begin(active)}>{t("编辑", "Edit")}</button>
             {addNote}
           </div>}

@@ -126,36 +126,50 @@
 /* Keep the reading colors on the two detail dialogs, including their toolbars. */
 .word-dialog, .expression-dialog {
   --background: #f2e8d5;
-  --foreground: #302d26;
+  --foreground: #2e2a23;
   --card: var(--background);
   --card-foreground: var(--foreground);
   --primary: #245c54;
-  --primary-foreground: var(--background);
-  --muted: #ece1cd;
-  --muted-foreground: #625846;
-  --accent: #d8e3d2;
-  --accent-foreground: var(--primary);
+  --primary-foreground: #f6efe1;
+  --muted: #e9dec9;
+  --muted-foreground: #665c4a;
+  --accent: #d7e3d3;
+  --accent-foreground: #1e4f48;
   --secondary: var(--muted);
   --secondary-foreground: var(--foreground);
-  --border: #c3b8a3;
-  --input: var(--border);
+  --border: color-mix(in srgb, #2e2a23 14%, transparent);
+  --border-hairline: color-mix(in srgb, #2e2a23 9%, transparent);
+  --surface-soft: color-mix(in srgb, #2e2a23 4.5%, #f2e8d5);
+  --surface-elevated: color-mix(in srgb, #ffffff 36%, #f2e8d5);
+  --input: color-mix(in srgb, #2e2a23 20%, transparent);
   --ring: var(--primary);
+  --reading-serif: "Lora", Georgia, "Times New Roman", "Noto Serif SC", serif;
   color: var(--foreground);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: 0 22px 54px -12px rgba(34, 28, 18, 0.22), 0 4px 14px -2px rgba(34, 28, 18, 0.08);
 }
 .dark :is(.word-dialog, .expression-dialog) {
   --background: #123438;
-  --foreground: #e0e6d9;
-  --muted: #193e42;
-  --muted-foreground: #adc1b9;
-  --primary: #91d3c3;
-  --accent: #284e4d;
-  --border: #496765;
+  --foreground: #e3e9dd;
+  --primary: #8fd2c2;
+  --primary-foreground: #0e2a2d;
+  --muted: #1a4045;
+  --muted-foreground: #a6bcb4;
+  --accent: #224c4c;
+  --accent-foreground: #b8ebe0;
+  --border: color-mix(in srgb, #e3e9dd 16%, transparent);
+  --border-hairline: color-mix(in srgb, #e3e9dd 10%, transparent);
+  --surface-soft: color-mix(in srgb, #e3e9dd 5%, #123438);
+  --surface-elevated: color-mix(in srgb, #e3e9dd 8%, #123438);
+  --input: color-mix(in srgb, #e3e9dd 22%, transparent);
+  box-shadow: 0 24px 60px -12px rgba(0, 0, 0, 0.55), 0 4px 16px -2px rgba(0, 0, 0, 0.3);
 }
 
 /* Native disclosures share the reading pages' type and keyboard treatment. */
 .reading-details {
-  border-top: 1px solid var(--border);
-  padding-top: 4px;
+  border-top: 1px solid var(--border-hairline, var(--border));
+  padding-top: 2px;
 }
 .reading-details > summary,
 .reading-help > summary {

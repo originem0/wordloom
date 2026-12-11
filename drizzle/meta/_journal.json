@@ -120,6 +120,13 @@
       "when": 1795759558592,
       "tag": "0016_card_word_keys",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1796997600000,
+      "tag": "0017_talk_v4_redesign",
+      "breakpoints": true
     }
   ]
 }

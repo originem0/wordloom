@@ -1,25 +1,28 @@
 // The contract between the expressions API (/api/expressions, admin only) and
-// the 表达 page: types, plus the few constants both sides must agree on.
+// the 表达 / 对谈 pages: types, plus the few constants both sides must agree on.
 // Everything that travels in these shapes is private data.
 //
 //   GET    /                                ExpressionListResponse
 //   POST   /                                CaptureRequest   → 201 ExpressionDetail | 409 DuplicateResponse
 //   GET    /:id                             ExpressionDetail
-//   PATCH  /:id                             ExpressionPatch  → ExpressionDetail | 400 { code: "INTENT_REQUIRED" }
+//   PATCH  /:id                             ExpressionPatch  → ExpressionDetail
 //   PATCH  /:id/passage-notes               PassageNoteChange → ExpressionDetail
 //   DELETE /:id                             → 204; permanently removes the entry and its timeline
 //   POST   /:id/encounters                  EncounterRequest → 201 ExpressionDetail
 //   POST   /:id/annotate                    → ExpressionDetail | 502 { code: "ANNOTATE_FAILED" }
-//   POST   /:id/reveal                      RevealRequest    → ExpressionDetail, unmasked this once
 //   GET    /:id/scene                       SceneResponse | 404 { code: "NO_SCENE" }
 //   POST   /:id/attempts                    AttemptRequest   → 201 AttemptResponse | 409 { code: "NOT_ACTIVE" }
 //   POST   /attempts/:encounterId/judge     → AttemptResponse
 //   POST   /attempts/:encounterId/overturn  OverturnRequest  → AttemptResponse | 409 { code: "NOT_JUDGED" }
+//   POST   /practice                        PracticeRequest  → 201 PracticeResponse | 502 { code: "PRACTICE_FAILED" }
 //   GET    /try?exclude=1,2                 TryResponse
-//   POST   /talk                            TalkRequest      → 201 TalkTurn | 502 { code: "TALK_FAILED", reason }
+//   POST   /talk                            TalkRequest      → 201 TalkTurn | SSE | 502 { code: "TALK_FAILED", reason }
 //   GET    /talk                            TalkListResponse
 //   GET    /talk/:thread                    TalkThreadResponse
+//   PATCH  /talk/:thread/focus              TalkFocusRequest → { focus: TalkFocusExpression[] }
+//   POST   /talk/:thread/review             → { review: TalkReview } | 502 { code: "REVIEW_FAILED", reason }
 //   DELETE /talk/:thread                    → 204
+//   POST   /talk/turn/:id/coach             → TalkTurn | 502 { code: "COACH_FAILED", reason }
 //   POST   /pick                            PickRequest      → PickResponse | 502 { code: "PICK_FAILED" }
 //   GET    /stats                           StatsResponse
 
@@ -33,8 +36,9 @@ export type SourceType = (typeof SOURCE_TYPES)[number];
 
 export type EncounterKind = "met" | "looked_up" | "reveal" | "attempt" | "used";
 export type IntentBy = "self" | "find" | "paste" | "ai";
-/** What the user had seen before an attempt; "masked" marks a hit that was
- *  served with its English withheld, or a reveal outside 试一条. */
+/** What the user had seen before an attempt. "revealed" means the user looked
+ *  at the target expression before writing (practice warm-up, does not advance
+ *  the spacing level). */
 export type Cue = "none" | "need" | "scene" | "revealed" | "masked";
 export type Outcome = "pass" | "fail";
 
@@ -45,47 +49,57 @@ export const EXPRESSION_LIMITS = {
   sourceTitle: 200,
   sourceLocator: 500,
   note: 4000,
-  // A message in 对谈 can become an entry's intent: it is cut to this then.
   intent: 1000,
-  // One message to the partner. Also the longest question an attempt answers:
-  // a masked hit is tried against the message that found it.
   said: 4000,
   attempt: 2000,
   paste: 10000,
+  memo: 2000,
 } as const;
+
+/** Maximum expressions carried as active focus targets in a single conversation. */
+export const TALK_FOCUS_LIMIT = 3;
 
 /** What the partner is told of a conversation: its opening turn plus the latest eleven. */
 export const TALK_HISTORY_TURNS = 12;
-/** Settings key ("1" = on): show 帮我起草 whatever the automatic rule says. */
+
+/** Legacy settings key retained for SettingsPage backwards compatibility. */
 export const DRAFT_SETTING_KEY = "expressions_draft";
 
-/** One entry as the list shows it. */
+/** Settings key for the user-visible, user-editable long-term learning memo. */
+export const LEARNING_MEMO_SETTING_KEY = "learning_memo";
+
+/** One entry as the list shows it. Originals and notes are always readable;
+ *  hiding an answer during recall is a UI state in the practice panel. */
 export interface ExpressionSummary {
   targetVersion?: number;
   id: number;
   status: ExpressionStatus;
-  /** The server withheld the English: `text` and `focus` are null here, and in
-   *  the detail so are `note`, `gloss`, `aiIntent` and everything on the
-   *  timeline but each row's kind, time, cue and outcome. True for entries in
-   *  the 想用 layer that have not graduated. */
+  /** Always false in v4: reading the library never hides originals or triggers
+   *  cool-down penalties. Kept on the type for downstream consumers. */
   masked: boolean;
-  text: string | null;
+  text: string;
   focus: string | null;
   intent: string | null;
   intentBy: IntentBy | null;
-  /** Where it was first met: the earliest `met` row. */
+  aiIntent: string | null;
   sourceType: SourceType | "find" | null;
   sourceTitle: string | null;
   occurredAt: number | null;
   createdAt: number;
   updatedAt: number;
-  /** 用出过: at least one pass that counted, which takes a day or more since
-   *  the answer was last on screen and no hint beyond the intent. */
+  /** Spacing level (0..4). Four independent productions graduate the entry. */
+  level: number;
+  /** Next due timestamp (ms), or null if not active / already graduated. */
+  dueAt: number | null;
+  /** True when active, not graduated, and due now. */
+  due: boolean;
+  /** Manual postpone timestamp set by the learner. */
+  snoozedUntil: number | null;
+  /** True once independently produced at least once (practice or spontaneous talk). */
   produced: boolean;
-  /** Five such passes: no longer asked, no longer masked. */
+  /** Reached top spacing level (4 independent productions). */
   graduated: boolean;
-  /** In 想用 but over its cap of twelve: not asked until an earlier entry
-   *  moves up or leaves. */
+  /** Always false in v4 (active queue cap removed). */
   queued: boolean;
 }
 
@@ -97,21 +111,18 @@ export interface Rewrite {
 
 /** What an `attempt` row keeps besides the sentence itself. */
 export interface AttemptFeedback {
-  /** The question as it was shown. */
   prompt: string;
   status: "pending" | "done" | "failed";
   used?: boolean;
   conveyed?: boolean;
+  /** Honest comparison between what the learner wrote and the target expression. */
+  comparison?: string | null;
   rewrites?: Rewrite[];
-  /** Activation that was in effect at submission. Older rows may lack it. */
   activeSince?: number | null;
-  /** Time of the original judgement. Later decisions are appended to judgments. */
   judgedAt?: number;
   judgments?: { at: number; outcome: Outcome }[];
   shownAt?: number[];
-  /** The outcome that stands is not the model's. */
   overturned?: boolean;
-  /** What the model had said; set the first time the user overturns it. */
   modelOutcome?: Outcome;
 }
 
@@ -120,18 +131,15 @@ export interface EncounterView {
   id: number;
   kind: EncounterKind;
   createdAt: number;
-  /** On `met` rows: when it was met, which the user can set. A time, so it stays on a masked row. */
   occurredAt: number | null;
   cue: Cue | null;
   outcome: Outcome | null;
-  // Null on every row while the entry is masked.
   text: string | null;
   textBefore: string | null;
   myAttempt: string | null;
   sourceType: SourceType | "find" | null;
   sourceTitle: string | null;
   sourceLocator: string | null;
-  /** Attempt rows only. */
   feedback: AttemptFeedback | null;
 }
 
@@ -140,8 +148,6 @@ export interface PassageNoteContent {
   examples: [string, string] | null;
 }
 
-/** Half-open UTF-16 offsets into the immutable, verbatim original. Equal words
- *  at different positions can have independent notes. */
 export interface PassageRange {
   start: number;
   end: number;
@@ -149,7 +155,6 @@ export interface PassageRange {
 
 export interface PassageNote extends PassageRange, PassageNoteContent {}
 
-/** Compare only this passage, so edits to other passages never collide. */
 export interface PassageNoteChange extends PassageRange {
   before: PassageNoteContent | null;
   after: PassageNoteContent | null;
@@ -168,56 +173,41 @@ export interface ExpressionDetail extends ExpressionSummary {
   focusRange?: PassageRange | null;
   legacyHistory?: boolean;
   note: string | null;
-  /** Empty for legacy entries and for every masked read, including the count. */
   passageNotes: PassageNote[];
   gloss: string | null;
-  aiIntent: string | null;
-  /** The annotate call has run; readable even while the gloss is withheld. */
   annotated: boolean;
   activeSince: number | null;
-  /** Oldest first. The earliest `met` row is the scene the entry came from:
-   *  for an entry kept from 对谈, its `textBefore` is the message of that turn
-   *  and its `myAttempt` the words of it that were put right. */
   timeline: EncounterView[];
 }
 
 export interface ExpressionListResponse {
-  /** Newest first. */
   expressions: ExpressionSummary[];
 }
 
-/** Where and when something was met; every field is optional. */
 export interface EncounterSource {
   textBefore?: string;
   sourceType?: SourceType;
   sourceTitle?: string;
   sourceLocator?: string;
-  /** Milliseconds since the epoch; the server uses now when absent. */
   occurredAt?: number;
 }
 
 export interface CaptureRequest extends EncounterSource {
   focusRange?: PassageRange;
-  /** Verbatim, the only required field. */
   text: string;
   focus?: string;
-  /** Save as a separate entry although one with the same norm exists. */
+  /** Optional cue and initial status (e.g. one-click save to active from talk review). */
+  intent?: string;
+  intentBy?: IntentBy;
+  status?: ExpressionStatus;
   force?: boolean;
-  /** Kept from something the partner wrote in 对谈: the message of that turn
-   *  becomes the scene (and `attempt` the words of it that were put right),
-   *  and the server sets the source to "find". */
   found?: { need: string; attempt?: string };
 }
 
-/** Met again: one more `met` row on an existing entry. */
 export interface EncounterRequest extends EncounterSource {
   text: string;
 }
 
-/** An absent field is left alone; null clears it. An entry in 想用 always has
- *  an intent: moving to "active" without one, here or already saved, is
- *  refused, and so is clearing it there. A change of layer is not an event
- *  and writes nothing to the timeline. */
 export interface ExpressionPatch {
   expectedUpdatedAt?: number;
   focusRange?: PassageRange | null;
@@ -226,48 +216,39 @@ export interface ExpressionPatch {
   intent?: string | null;
   intentBy?: IntentBy;
   status?: ExpressionStatus;
-  /** Corrects when the entry was first met (the earliest `met` row). */
+  snoozedUntil?: number | null;
   occurredAt?: number;
 }
 
-/** 409 from POST /: an entry with the same norm exists. Nothing was saved. */
 export interface DuplicateResponse {
   error: string;
   code: "DUPLICATE";
-  /** Newest first. */
   existing: Pick<ExpressionSummary, "id" | "masked" | "text" | "intent" | "createdAt">[];
 }
 
-// --- 揭晓 ---
-
-/** "masked": revealed from 对谈, the list or the detail. Anything else is the
- *  hint level at which the user gave up inside 试一条. Revealing an entry that
- *  is not masked writes nothing. */
-export interface RevealRequest {
-  cue: "masked" | "none" | "need" | "scene";
-}
-
-// --- 试一条 ---
+// --- 练习与微输出 ---
 
 export interface TryItem {
   targetVersion?: number;
   id: number;
-  /** The question: a stored fresh scene when there is one, else the intent. */
+  /** Best available prompt for recall (intent, aiIntent, or cached scene). */
   prompt: string;
-  /** Where this question starts on the hint ladder. */
   cue: "none" | "need";
-  /** First hint. Not to be shown while the level is "none". */
   intent: string;
-  /** Whether GET /:id/scene can serve the second hint. */
+  aiIntent: string | null;
+  /** Full target details so the client can fold/unfold locally without server penalty. */
+  text: string;
+  focus: string | null;
+  gloss: string | null;
+  level: number;
+  dueAt: number | null;
   hasScene: boolean;
 }
 
 export interface TryResponse {
-  /** At most three, longest overdue first. */
   items: TryItem[];
 }
 
-/** The earliest `met` row with the focus blanked out. */
 export interface SceneResponse {
   scene: string;
   before: string | null;
@@ -276,9 +257,7 @@ export interface SceneResponse {
 export interface AttemptRequest {
   targetVersion?: number;
   text: string;
-  /** The highest hint level seen before answering. */
   cue: "none" | "need" | "scene" | "revealed";
-  /** The question as it was shown. */
   prompt: string;
 }
 
@@ -287,134 +266,177 @@ export type Verdict = "used" | "conveyed" | "missed";
 
 export interface AttemptResponse {
   encounterId: number;
-  /** "failed": the judgement did not come back. The sentence is saved, nothing
-   *  is counted, and POST /attempts/:encounterId/judge retries on the same row. */
   status: "done" | "failed";
-  /** The model's reading, in the three wordings the page uses. */
   verdict: Verdict | null;
-  /** What counts. Differs from the verdict once the user has overturned it. */
   outcome: Outcome | null;
   overturned: boolean;
-  /** At most two. Empty whenever `answer` is withheld: a rewrite gives it away. */
+  /** Honest comparison between the learner's phrasing and the target expression. */
+  comparison: string | null;
   rewrites: Rewrite[];
-  /** The English. Withheld after a miss that had only the fresh scene, and
-   *  while there is no judgement. */
-  answer: { text: string; focus: string | null; gloss: string | null } | null;
-  /** Set instead of `answer` after such a miss: try again with this hint. */
+  /** Always shown after submitting an attempt so the learner can compare directly. */
+  answer: { text: string; focus: string | null; gloss: string | null };
   intent: string | null;
+  /** Whether this attempt advanced the spacing level (false for revealed warm-ups or misses). */
+  counted: boolean;
+  nextDueAt: number | null;
 }
 
 export interface OverturnRequest {
   outcome: Outcome;
 }
 
+/** Micro-output: weave 1–3 due expressions into a short cohesive paragraph. */
+export interface PracticeRequest {
+  expressionIds: number[];
+  text: string;
+  /** Which target ids were revealed before writing (counted as warm-up, not blind recall). */
+  revealedIds?: number[];
+  prompt?: string;
+}
+
+export interface PracticeItemResult {
+  expressionId: number;
+  target: string;
+  text: string;
+  focus: string | null;
+  used: boolean;
+  natural: boolean;
+  comparison: string;
+  encounterId: number;
+  outcome: Outcome;
+  counted: boolean;
+  nextDueAt: number | null;
+}
+
+export interface PracticeResponse {
+  overallFeedback: string;
+  rewrites: Rewrite[];
+  items: PracticeItemResult[];
+}
+
 // --- 对谈 ---
 
-/** One message to the partner. Without `thread` it opens a new conversation. */
 export interface TalkRequest {
   messageId?: string;
   said: string;
-  /** The conversation it continues: the `thread` of its turns. */
   thread?: number;
+  /** Optional 0..3 expression ids to carry as focus targets when opening a new thread. */
+  focusIds?: number[];
+}
+
+export interface TalkFocusRequest {
+  focusIds: number[];
 }
 
 export interface Suggestion {
-  /** A fix: the whole message as it would be said. Something worth keeping:
-   *  the sentence of the turn it stands in. */
   text: string;
   why: string;
-  /** The expression itself, when it is only part of `text`. */
   focus?: string;
 }
 
-export interface TalkHit {
-  /** As this answer shows it: a hit in 想用 keeps its English back unless the
-   *  message it answers was written in English. */
-  expression: ExpressionSummary;
-  /** Withheld while the hit is masked: it tends to give the answer away. */
-  why: string | null;
+/** An expression from the library that the learner spontaneously produced in this turn. */
+export interface TalkUsedExpression {
+  id: number;
+  text: string;
+  focus: string | null;
+  counted: boolean;
 }
 
-/**
- * One turn of a conversation: the message, the partner's reply, and what came
- * with it. Wherever a string says the target of an entry whose English this
- * answer holds back, those words are "____": in the reply, in every note, and
- * when a conversation is read again later in the user's own message too.
- */
+/** Active focus target displayed in the conversation header. */
+export interface TalkFocusExpression {
+  id: number;
+  text: string;
+  focus: string | null;
+  intent: string | null;
+  aiIntent: string | null;
+  gloss: string | null;
+  level: number;
+  usedInThread: boolean;
+}
+
+/** One turn of 对谈: lightweight streaming reply, optional on-demand coaching,
+ *  and automatic detection of spontaneously used expressions. */
 export interface TalkTurn {
   id: number;
-  /** When the conversation was opened; identifies it. */
   thread: number;
   createdAt: number;
   said: string;
   reply: string;
-  /** How an articulate speaker would have put `said`. Null when it needs no change. */
+  /** True once the user requested on-demand breakdown for this turn (or legacy coached turn). */
+  coached: boolean;
   fix: Suggestion | null;
-  /** At most three; every `from` stands in `said` word for word. */
   rewrites: Rewrite[];
-  /** At most two expressions worth keeping, each inside a sentence the reply or the fix really has. */
   fresh: Suggestion[];
-  /** What the library has for what was said. */
-  mine: TalkHit[];
-  /** How many entries fitted into the index this time, out of how many. */
-  searched: number;
-  total: number;
-  /** The reply is kept even when its separate coaching call did not finish. */
+  usedExpressions: TalkUsedExpression[];
   coachingFailure?: TalkFailure["reason"];
-  /** An occasional scene the server chose from expressions due for recall. */
-  review?: { id: number; scene: string };
-  /** The previous scene answered by this turn, using the usual attempt rules. */
-  reviewResult?: AttemptResponse;
+}
+
+export interface TalkReviewGap {
+  originalSaid: string;
+  intent: string;
+  naturalEnglish: string;
+  focus?: string;
+  why: string;
+}
+
+export interface TalkReviewTakeaway {
+  text: string;
+  focus?: string;
+  intent: string;
+  why: string;
+}
+
+export interface TalkReview {
+  summary: string;
+  gaps: TalkReviewGap[];
+  takeaways: TalkReviewTakeaway[];
+  usedIds: number[];
+  suggestedMemo: string | null;
+  reviewedAt: number;
 }
 
 export interface TalkThread {
   thread: number;
-  /** The start of its opening message. */
   title: string;
   turns: number;
   updatedAt: number;
+  focusCount: number;
+  reviewedAt: number | null;
 }
 
 export interface TalkListResponse {
-  /** Latest first. */
   threads: TalkThread[];
 }
 
 export interface TalkThreadResponse {
-  /** Oldest first, each as the library stands now: a hit is masked or not by
-   *  what it is today. */
+  thread: number;
   turns: TalkTurn[];
+  focus: TalkFocusExpression[];
+  review: TalkReview | null;
 }
 
-/** 502 from POST /talk: the model gave no usable answer and nothing was written. */
 export interface TalkFailure {
   error: string;
-  code: "TALK_FAILED";
+  code: "TALK_FAILED" | "COACH_FAILED" | "REVIEW_FAILED";
   reason: "not configured" | "timeout" | "busy" | "failed";
 }
 
 // --- 帮我挑 ---
 
 export interface PickRequest {
-  /** The pasted conversation. */
   text: string;
 }
 
 export interface PickResponse {
-  /** At most three; every `text` is a verbatim substring of the input. */
   picks: { text: string; before: string | null; why: string }[];
 }
 
 // --- 首页的数 ---
 
 export interface StatsResponse {
-  /** Entries with at least one pass that counted. */
+  active: number;
+  due: number;
   produced: number;
-  /** Days (UTC+8) with a write from this page while something was due. */
-  testableDays: number;
-  /** Of those, days with an attempt. */
-  attemptDays: number;
-  /** When the first entry was saved, and four weeks after that. */
-  since: number | null;
-  judgeAt: number | null;
+  graduated: number;
+  usedInTalk: number;
 }

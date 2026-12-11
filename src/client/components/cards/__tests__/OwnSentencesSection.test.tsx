@@ -14,8 +14,9 @@ import type { ExpressionSummary } from "@/shared/expressions";
 const AT = new Date(2026, 10, 20).getTime();
 function entry(id: number, text: string, overrides: Partial<ExpressionSummary> = {}): ExpressionSummary {
   return {
-    id, text, masked: false, focus: null, status: "seen", intent: null, intentBy: null,
+    id, text, masked: false, focus: null, status: "seen", intent: null, intentBy: null, aiIntent: null,
     sourceType: "book", sourceTitle: "My reading", occurredAt: AT, createdAt: AT, updatedAt: AT,
+    level: 0, dueAt: null, due: false, snoozedUntil: null,
     produced: false, graduated: false, queued: false, ...overrides,
   };
 }
@@ -113,7 +114,6 @@ describe("a word card's own saved sentences", () => {
     expect(links()[1].querySelector("mark")).toHaveTextContent("blocked");
     expect(document.body).not.toHaveTextContent("A masked block.");
     expect(document.body).not.toHaveTextContent("A retired block.");
-    expect(screen.getByText("练习中隐藏的原文不在这里显示。")).toBeInTheDocument();
     expect(requests.map((r) => r.url)).toEqual(["/api/auth/me", "/api/expressions"]);
   });
 

@@ -74,6 +74,11 @@ describe("Gemini model probes", () => {
     expect((await run({ target: "deepModel", ...gemini, model: "g" })).ok).toBe(true);
   });
 
+  it("cardsModel accepts a single-card JSON object returned by json_object relays", async () => {
+    upstream(geminiText('{"word":"signal","coreMeaning":"信号","collocations":[],"examples":[]}'));
+    expect((await run({ target: "cardsModel", ...gemini, model: "g" })).ok).toBe(true);
+  });
+
   it("deepModel fails on an incomplete structure and on a JSON null", async () => {
     upstream(geminiText('{"schemaAnalysis":{"coreSchema":"path"}}'));
     expect((await run({ target: "deepModel", ...gemini, model: "g" })).ok).toBe(false);
@@ -115,6 +120,61 @@ describe("OpenAI-compatible probes", () => {
     expect((await run({ target: "utilityModel", ...openai })).error?.message).toBe("Empty response");
     upstream({ choices: [] });
     expect((await run({ target: "utilityModel", ...openai })).error?.message).toBe("Empty response");
+  });
+
+  it("a model probe reports reasoning-token truncation instead of Empty response", async () => {
+    upstream({ choices: [{ message: { content: "", reasoning_content: "thinking..." }, finish_reason: "length" }] });
+    const body = await run({ target: "utilityModel", ...openai });
+    expect(body.ok).toBe(false);
+    expect(body.error?.message).toContain("finish_reason=length");
+    expect(body.error?.message).toContain("reasoning");
+  });
+
+  it("openaiListModels with verify filters out non-chat models before slicing and omits max_tokens", async () => {
+    const seenBodies: Array<Record<string, unknown>> = [];
+    const nonChat = Array.from({ length: 12 }, (_, i) => ({ id: `nemotron-embed-${i}` }));
+    const mock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith("/models")) {
+        return new Response(JSON.stringify({ data: [...nonChat, { id: "recraft-v4" }, { id: "llama-safety-guard-8b" }, { id: "grok-chat" }] }), { status: 200 });
+      }
+      seenBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response(JSON.stringify(chat("OK")), { status: 200 });
+    });
+    globalThis.fetch = mock as unknown as typeof fetch;
+    const body = await run({ target: "openaiListModels", baseUrl: openai.baseUrl, apiKey: "k", verify: true });
+    expect(body.ok).toBe(true);
+    expect(body.result).toMatchObject({ models: ["grok-chat"], modelCount: 1, totalListed: 15, verified: true, truncated: false });
+    expect(seenBodies).toHaveLength(1);
+    expect(seenBodies[0]).toMatchObject({ model: "grok-chat" });
+    expect(seenBodies[0]).not.toHaveProperty("max_tokens");
+  });
+
+  it("openaiListModels with verify uses SSE first-token probing, classifies no_channel, and keeps allModels", async () => {
+    const mock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith("/models")) {
+        return new Response(JSON.stringify({ data: [{ id: "thinker-pro" }, { id: "dead-model" }] }), { status: 200 });
+      }
+      const req = JSON.parse(String(init?.body ?? "{}")) as { model?: string; stream?: boolean };
+      expect(req.stream).toBe(true);
+      if (req.model === "thinker-pro") {
+        const sse = 'data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}\n\n';
+        return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response(JSON.stringify({ error: { message: "No available channel for model dead-model" } }), { status: 503 });
+    });
+    globalThis.fetch = mock as unknown as typeof fetch;
+
+    const body = await run({ target: "openaiListModels", slot: "gemini", protocol: "openai", baseUrl: openai.baseUrl, apiKey: "k", verify: true });
+    expect(body.ok).toBe(true);
+    expect(body.result).toMatchObject({
+      models: ["thinker-pro"],
+      allModels: ["thinker-pro", "dead-model"],
+      modelCount: 1,
+      verified: true,
+    });
+    const statuses = (body.result as { statuses: Record<string, { ok: boolean; reason?: string }> }).statuses;
+    expect(statuses["thinker-pro"].ok).toBe(true);
+    expect(statuses["dead-model"]).toMatchObject({ ok: false, reason: "no_channel" });
   });
 
   it("a model probe surfaces the upstream error message", async () => {

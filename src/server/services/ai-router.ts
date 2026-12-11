@@ -1,4 +1,4 @@
-import { getFirstSetting, type JsonCall, type StreamCall, type ParsedCard } from "./ai-shared.js";
+import { getFirstSetting, getRelayConfig, type JsonCall, type StreamCall, type ParsedCard, type RelayProtocol, type RelaySlot } from "./ai-shared.js";
 import {
   geminiGenerateCards,
   geminiGenerateDeepLayer,
@@ -15,30 +15,34 @@ import {
 } from "./openai-compat.js";
 
 // ---------------------------------------------------------------------------
-// Provider resolution
+// Relay slot & protocol resolution
 // ---------------------------------------------------------------------------
 
-type ProviderType = "gemini" | "openai";
-
-/** `borrow` names a route whose provider is used while this one has none. */
-async function getProvider(route: string, borrow?: string): Promise<ProviderType> {
+/** `borrow` names a route whose relay slot is used while this one has none. */
+async function getSlot(route: string, borrow?: string): Promise<RelaySlot> {
   const keys = [`${route}_provider`, ...(borrow ? [`${borrow}_provider`] : [])];
   const val = (await getFirstSetting(keys)).toLowerCase();
   return val === "openai" ? "openai" : "gemini";
 }
 
+async function resolveRoute(route: string, borrow?: string): Promise<{ slot: RelaySlot; protocol: RelayProtocol }> {
+  const slot = await getSlot(route, borrow);
+  const { protocol } = await getRelayConfig(slot);
+  return { slot, protocol };
+}
+
 // ---------------------------------------------------------------------------
-// Routed exports — same signatures as the old gemini.ts exports
+// Routed exports — same signatures as before, now protocol-independent per slot
 // ---------------------------------------------------------------------------
 
 export async function generateCards(
   words: string[], signal?: AbortSignal,
 ): Promise<{ success: ParsedCard[]; failed: { word: string; error: string }[] }> {
-  const provider = await getProvider("cards");
-  if (provider === "openai") {
-    return openaiGenerateCards(words, signal);
+  const { slot, protocol } = await resolveRoute("cards");
+  if (protocol === "openai") {
+    return openaiGenerateCards(words, signal, slot);
   }
-  return geminiGenerateCards(words, signal);
+  return geminiGenerateCards(words, signal, slot);
 }
 
 export async function generateDeepLayer(
@@ -51,19 +55,19 @@ export async function generateDeepLayer(
   schemaAnalysis?: unknown;
   boundaryTests: unknown[];
 }> {
-  const provider = await getProvider("deep");
-  if (provider === "openai") {
-    return openaiGenerateDeepLayer(word, signal);
+  const { slot, protocol } = await resolveRoute("deep");
+  if (protocol === "openai") {
+    return openaiGenerateDeepLayer(word, signal, slot);
   }
-  return geminiGenerateDeepLayer(word, signal);
+  return geminiGenerateDeepLayer(word, signal, slot);
 }
 
 export async function extractWords(text: string): Promise<string[]> {
-  const provider = await getProvider("utility");
-  if (provider === "openai") {
-    return openaiExtractWords(text);
+  const { slot, protocol } = await resolveRoute("utility");
+  if (protocol === "openai") {
+    return openaiExtractWords(text, slot);
   }
-  return geminiExtractWords(text);
+  return geminiExtractWords(text, slot);
 }
 
 /**
@@ -71,11 +75,11 @@ export async function extractWords(text: string): Promise<string[]> {
  * A route with no settings of its own runs on the cards route's.
  */
 export async function generateJson(route: string, opts: Omit<JsonCall, "route">): Promise<unknown> {
-  const provider = await getProvider(route, "cards");
-  return provider === "openai" ? openaiJson({ route, ...opts }) : geminiJson({ route, ...opts });
+  const { slot, protocol } = await resolveRoute(route, "cards");
+  return protocol === "openai" ? openaiJson({ route, ...opts }, slot) : geminiJson({ route, ...opts }, slot);
 }
 
 export async function generateTextStream(route: string, opts: Omit<StreamCall, "route">): Promise<string> {
-  const provider = await getProvider(route, "cards");
-  return provider === "openai" ? openaiTextStream({ route, ...opts }) : geminiTextStream({ route, ...opts });
+  const { slot, protocol } = await resolveRoute(route, "cards");
+  return protocol === "openai" ? openaiTextStream({ route, ...opts }, slot) : geminiTextStream({ route, ...opts }, slot);
 }

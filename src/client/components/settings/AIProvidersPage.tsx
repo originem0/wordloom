@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Cpu, Loader2, PlayCircle, Zap } from "lucide-react";
+import { Activity, Cpu, Loader2, PlayCircle, Zap } from "lucide-react";
 import { toast } from "sonner";
 import { ApiError, apiPost } from "@/client/lib/api";
 import { errorMessage, useI18n } from "@/client/lib/i18n";
@@ -20,21 +20,35 @@ import {
 } from "./SettingWidgets";
 
 type Drafts = Record<string, string>;
-type ProviderType = "gemini" | "openai";
+type RelaySlot = "gemini" | "openai";
+type RelayProtocol = "gemini" | "openai";
 
-const PROVIDERS: ProviderType[] = ["gemini", "openai"];
+interface ModelProbeStatus {
+  ok: boolean;
+  latencyMs?: number;
+  reason?: "ok" | "no_channel" | "timeout" | "auth" | "rate_limit" | "error";
+  detail?: string;
+}
+
+interface SlotModelState {
+  models: string[];
+  statuses: Record<string, ModelProbeStatus>;
+  verified: boolean;
+}
+
+const SLOTS: RelaySlot[] = ["gemini", "openai"];
 
 const ROUTES = [
   { key: "cards", label: ["词卡", "Cards"], subtitle: ["生成词义、音标和例句", "Generate meanings, pronunciation and examples"], testTarget: "cardsModel" },
   { key: "deep", label: ["深度分析", "Deep Analysis"], subtitle: ["补充意象图、近义词对比和边界测试", "Add core images, word comparisons and boundary tests"], testTarget: "deepModel" },
   { key: "utility", label: ["辅助任务", "Utility"], subtitle: ["从文本中挑词并做简短整理", "Extract words and organise short text"], testTarget: "utilityModel" },
-  // No probe of its own: it is tested as a cards call on this row's provider and model.
+  // No probe of its own: it is tested as a cards call on this row's slot and model.
   // `once` suppresses the fallback controls: expressions and conversation
   // stay on the selected model, even when a conversation call is retried.
   { key: "expressions", label: ["表达", "Expressions"], subtitle: ["表达库与对谈。留空的项沿用词卡路由", "Expressions and Conversation. Empty fields inherit the Cards route"], testTarget: "cardsModel", inherits: "cards", once: true },
 ] as const;
 
-const GEMINI_DEFAULTS: Record<string, string> = {
+const SLOT1_MODEL_DEFAULTS: Record<string, string> = {
   cards_model: "",
   cards_fallback_model: "",
   deep_model: "",
@@ -46,24 +60,68 @@ const GEMINI_DEFAULTS: Record<string, string> = {
 
 const RIME_DEFAULTS: Record<string, string> = { rime_model: "coda", rime_speaker: "astra", rime_speed: "1" };
 
+const EMPTY_SLOT_MODELS: SlotModelState = { models: [], statuses: {}, verified: false };
+
+function defaultProtocolFor(slot: RelaySlot): RelayProtocol {
+  return slot;
+}
+
+function normalizeProtocol(raw: string | undefined, slot: RelaySlot): RelayProtocol {
+  const v = (raw ?? "").trim().toLowerCase();
+  if (v === "openai" || v === "gemini") return v;
+  return defaultProtocolFor(slot);
+}
+
 /**
  * What a route runs on, as the server resolves it: its own setting, then, for
  * a route that inherits, the same setting of the route it follows.
  */
-function resolveRoute(route: (typeof ROUTES)[number], get: (key: string) => string, generalModel?: string) {
+function resolveRoute(
+  route: (typeof ROUTES)[number],
+  get: (key: string) => string,
+  protocolOf: (slot: RelaySlot) => RelayProtocol,
+  generalModel?: string,
+) {
   const setting = (name: string) => get(`${route.key}_${name}`) || ("inherits" in route ? get(`${route.inherits}_${name}`) : "");
-  const provider = (setting("provider") || "gemini") as ProviderType;
-  const model = setting(provider === "openai" ? "openai_model" : "model") || (provider === "gemini" ? generalModel || "gemini-2.5-flash" : "");
-  return { provider, model };
+  const slot = (setting("provider") || "gemini") as RelaySlot;
+  const protocol = protocolOf(slot);
+  const model = setting(slot === "openai" ? "openai_model" : "model")
+    || (slot === "gemini" && protocol === "gemini" ? generalModel || "gemini-2.5-flash" : "");
+  return { slot, protocol, model };
 }
 
-/** Model list detected earlier in this browser session ([] if none or unreadable). */
-function readCachedModels(provider: ProviderType, baseUrl: string, revision: string): string[] {
+function readModelList(result: unknown): {
+  models: string[];
+  allModels: string[];
+  statuses: Record<string, ModelProbeStatus>;
+  totalListed: number;
+  filteredOut: number;
+  verified: boolean;
+} {
+  const r = (result && typeof result === "object" ? result : {}) as Record<string, unknown>;
+  const models = Array.isArray(r.models) ? r.models.filter((m): m is string => typeof m === "string") : [];
+  const allModels = Array.isArray(r.allModels) ? r.allModels.filter((m): m is string => typeof m === "string") : models;
+  const rawStatuses = r.statuses && typeof r.statuses === "object" ? (r.statuses as Record<string, ModelProbeStatus>) : {};
+  return {
+    models,
+    allModels,
+    statuses: rawStatuses,
+    totalListed: typeof r.totalListed === "number" ? r.totalListed : allModels.length,
+    filteredOut: typeof r.filteredOut === "number" ? r.filteredOut : 0,
+    verified: r.verified === true,
+  };
+}
+
+/** Model list detected earlier in this browser session. */
+function readCachedSlotModels(slot: RelaySlot, baseUrl: string, protocol: RelayProtocol, revision: string): SlotModelState {
   try {
-    const cached = JSON.parse(sessionStorage.getItem(`wordloom:ai-${provider}-models`) ?? "null");
-    return cached?.baseUrl === baseUrl && cached.revision === revision ? readModelList(cached).models : [];
+    const cached = JSON.parse(sessionStorage.getItem(`wordloom:ai-${slot}-models`) ?? "null");
+    if (!cached || cached.baseUrl !== baseUrl || cached.revision !== revision) return EMPTY_SLOT_MODELS;
+    if (cached.protocol && cached.protocol !== protocol) return EMPTY_SLOT_MODELS;
+    const parsed = readModelList(cached);
+    return { models: parsed.allModels, statuses: parsed.statuses, verified: parsed.verified };
   } catch {
-    return [];
+    return EMPTY_SLOT_MODELS;
   }
 }
 
@@ -83,22 +141,53 @@ function readCachedHealth(revision: string): RouteHealth {
   } catch { return {}; }
 }
 
-/** Narrow the untyped `result` of a listModels / openaiListModels test. */
-function readModelList(result: unknown): { models: string[]; totalListed: number } {
-  const r = (result && typeof result === "object" ? result : {}) as { models?: unknown; totalListed?: unknown };
-  const models = Array.isArray(r.models) ? r.models.filter((m): m is string => typeof m === "string") : [];
-  return { models, totalListed: typeof r.totalListed === "number" ? r.totalListed : models.length };
+function statusRank(status: ModelProbeStatus | undefined): number {
+  if (!status) return 1;
+  if (status.ok) return 0;
+  if (status.reason === "timeout" || status.reason === "rate_limit") return 2;
+  if (status.reason === "no_channel") return 4;
+  return 3;
 }
 
-function roleCandidates(models: string[], role: string) {
+function sortSlotModels(models: string[], statuses: Record<string, ModelProbeStatus>): string[] {
+  return [...new Set(models)].sort((a, b) => {
+    const ra = statusRank(statuses[a]);
+    const rb = statusRank(statuses[b]);
+    if (ra !== rb) return ra - rb;
+    if (ra === 0) {
+      const la = statuses[a]?.latencyMs ?? Number.MAX_SAFE_INTEGER;
+      const lb = statuses[b]?.latencyMs ?? Number.MAX_SAFE_INTEGER;
+      if (la !== lb) return la - lb;
+    }
+    return a.localeCompare(b);
+  });
+}
+
+function roleCandidates(models: string[], statuses: Record<string, ModelProbeStatus>, role: string) {
   const textModels = [...new Set(models)].filter((m) => !/tts|audio|speech/i.test(m));
-  const score = (m: string) => {
-    if (role === "deep") return (/pro|gpt-5/i.test(m) ? 20 : 0) + (/flash/i.test(m) ? -4 : 0);
-    if (role === "cards") return (/flash|mini/i.test(m) ? 10 : 0) + (/pro/i.test(m) ? 2 : 0);
-    if (role === "utility") return (/flash|mini/i.test(m) ? 12 : 0) + (/pro/i.test(m) ? -2 : 0);
+  const roleScore = (m: string) => {
+    if (role === "deep") return (/pro|gpt-5|reasoner|r1|claude|opus|sonnet/i.test(m) ? 20 : 0) + (/flash/i.test(m) ? -4 : 0);
+    if (role === "cards") return (/flash|mini|chat|sonnet/i.test(m) ? 10 : 0) + (/pro/i.test(m) ? 2 : 0);
+    if (role === "utility") return (/flash|mini|lite|haiku/i.test(m) ? 12 : 0) + (/pro/i.test(m) ? -2 : 0);
     return 0;
   };
-  return textModels.sort((a, b) => score(b) - score(a) || a.localeCompare(b));
+  return textModels.sort((a, b) => {
+    const ra = statusRank(statuses[a]);
+    const rb = statusRank(statuses[b]);
+    if (ra !== rb) return ra - rb;
+    return roleScore(b) - roleScore(a) || a.localeCompare(b);
+  });
+}
+
+function formatLatency(ms?: number): string {
+  if (typeof ms !== "number" || Number.isNaN(ms)) return "";
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
+}
+
+function isCustomRelayUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  return !/generativelanguage\.googleapis\.com/i.test(trimmed);
 }
 
 export function AIProvidersPage() {
@@ -113,11 +202,20 @@ export function AIProvidersPage() {
   const probeVersion = useRef(0);
   const [initialized, setInitialized] = useState(false);
 
-  // Per-provider state
-  const [geminiModels, setGeminiModels] = useState<string[]>([]);
-  const [openaiModels, setOpenaiModels] = useState<string[]>([]);
-  const [detectingGemini, setDetectingGemini] = useState(false);
-  const [detectingOpenai, setDetectingOpenai] = useState(false);
+  // Per-slot model lists and liveness probe states
+  const [slotModels, setSlotModels] = useState<Record<RelaySlot, SlotModelState>>({
+    gemini: EMPTY_SLOT_MODELS,
+    openai: EMPTY_SLOT_MODELS,
+  });
+  const [slotBusy, setSlotBusy] = useState<Record<RelaySlot, "list" | "verify" | null>>({
+    gemini: null,
+    openai: null,
+  });
+  const [expandedSlotModels, setExpandedSlotModels] = useState<Record<RelaySlot, boolean>>({
+    gemini: false,
+    openai: false,
+  });
+
   const [testingAll, setTestingAll] = useState(false);
   const [testingSingle, setTestingSingle] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -125,38 +223,40 @@ export function AIProvidersPage() {
   const [showAllCandidates, setShowAllCandidates] = useState<Record<string, boolean>>({});
   const [routeHealth, setRouteHealth] = useState<RouteHealth>({});
 
-  // Seed the drafts from the saved settings once, the first render they are
-  // available. Done during render (not in an effect) so the form never paints
-  // empty first; `initialized` keeps later refetches from overwriting what the
-  // user is typing.
+  // Seed drafts from saved settings once, on the first render they are available.
   if (settings && !initialized) {
+    const geminiProto = normalizeProtocol(settings.gemini_protocol, "gemini");
+    const openaiProto = normalizeProtocol(settings.openai_protocol, "openai");
     const d: Drafts = {
+      gemini_name: settings.gemini_name ?? "",
+      gemini_protocol: geminiProto,
       gemini_api_key: "",
       gemini_base_url: settings.gemini_base_url ?? "",
+      openai_name: settings.openai_name ?? "",
+      openai_protocol: openaiProto,
       openai_api_key: "",
       openai_base_url: settings.openai_base_url ?? "",
       rime_api_key: "",
       ...Object.fromEntries(Object.entries(RIME_DEFAULTS).map(([key, value]) => [key, settings[key] || value])),
     };
-    // Route providers. One that inherits stays empty until chosen: seeding it
-    // with "gemini" would pin it on the next save and stop it following.
     for (const r of ROUTES) {
       d[`${r.key}_provider`] = settings[`${r.key}_provider`] ?? ("inherits" in r ? "" : "gemini");
     }
-    // Gemini model keys
-    for (const [k, v] of Object.entries(GEMINI_DEFAULTS)) {
+    for (const [k, v] of Object.entries(SLOT1_MODEL_DEFAULTS)) {
       d[k] = settings[k] ?? v;
     }
-    // OpenAI model keys
     for (const r of ROUTES) {
       d[`${r.key}_openai_model`] = settings[`${r.key}_openai_model`] ?? "";
       if (!("once" in r)) d[`${r.key}_openai_fallback_model`] = settings[`${r.key}_openai_fallback_model`] ?? "";
     }
+    const rev = settings._revision ?? "";
     setBaseDraft(d);
-    setGeminiModels(readCachedModels("gemini", d.gemini_base_url, settings._revision ?? ""));
-    setOpenaiModels(readCachedModels("openai", d.openai_base_url, settings._revision ?? ""));
-    setRouteHealth(readCachedHealth(settings._revision ?? ""));
-    setSavedRevision(settings._revision ?? "");
+    setSlotModels({
+      gemini: readCachedSlotModels("gemini", d.gemini_base_url, geminiProto, rev),
+      openai: readCachedSlotModels("openai", d.openai_base_url, openaiProto, rev),
+    });
+    setRouteHealth(readCachedHealth(rev));
+    setSavedRevision(rev);
     setDrafts(d);
     setInitialized(true);
   }
@@ -164,138 +264,201 @@ export function AIProvidersPage() {
   useEffect(() => {
     if (!savedRevision || settings?._revision !== savedRevision || !Object.keys(routeHealth).length) return;
     if (Object.entries(drafts).some(([key, value]) => value !== baseDraft[key])) return;
-    // A probe may include an upstream diagnostic or response body. Only its
-    // status and latency belong in browser storage for this settings revision.
     const routes = Object.fromEntries(Object.entries(routeHealth).map(([key, { ok, latencyMs }]) => [key, { ok, latencyMs }]));
     try { sessionStorage.setItem(HEALTH_CACHE, JSON.stringify({ revision: savedRevision, routes })); } catch { /* storage unavailable */ }
   }, [baseDraft, drafts, routeHealth, savedRevision, settings?._revision]);
 
   const draftValue = useCallback((key: string) => drafts[key] ?? "", [drafts]);
+  const protocolOf = useCallback(
+    (slot: RelaySlot): RelayProtocol => normalizeProtocol(drafts[`${slot}_protocol`], slot),
+    [drafts],
+  );
+
+  const relayName = useCallback(
+    (slot: RelaySlot, withDefaultIndex = true) => {
+      const custom = (drafts[`${slot}_name`] ?? "").trim();
+      const base = slot === "gemini" ? t("中转站 1", "Relay 1") : t("中转站 2", "Relay 2");
+      if (!custom) return base;
+      return withDefaultIndex ? `${base} · ${custom}` : custom;
+    },
+    [drafts, t],
+  );
+
   const setDraft = useCallback((key: string, value: string) => {
     probeVersion.current++;
     setRouteHealth({});
-    if (key === "gemini_base_url" || key === "gemini_api_key") setGeminiModels([]);
-    if (key === "openai_base_url" || key === "openai_api_key") setOpenaiModels([]);
+    if (key === "gemini_base_url" || key === "gemini_api_key" || key === "gemini_protocol") {
+      setSlotModels((prev) => ({ ...prev, gemini: EMPTY_SLOT_MODELS }));
+    }
+    if (key === "openai_base_url" || key === "openai_api_key" || key === "openai_protocol") {
+      setSlotModels((prev) => ({ ...prev, openai: EMPTY_SLOT_MODELS }));
+    }
     setDrafts((prev) => ({ ...prev, [key]: value }));
   }, []);
 
-  const hasGeminiKey = settings?.gemini_api_key === "configured";
-  const hasOpenaiKey = settings?.openai_api_key === "configured";
+  const hasSavedKey = useCallback(
+    (slot: RelaySlot) => settings?.[`${slot}_api_key`] === "configured",
+    [settings],
+  );
   const hasRimeKey = settings?.rime_api_key === "configured";
 
-  // --- Detect models ---
-  const detectGeminiModels = useCallback(async () => {
-    const version = probeVersion.current;
-    setDetectingGemini(true);
-    try {
-      const payload: Record<string, unknown> = { target: "listModels", baseUrl: draftValue("gemini_base_url"), verify: true };
-      if (drafts.gemini_api_key?.trim()) payload.apiKey = drafts.gemini_api_key.trim();
-      const res = await apiPost<SettingTestResponse>("/api/settings/test", payload);
-      if (version !== probeVersion.current) return;
-      if (!res.ok) { toast.error(t(`Gemini 模型识别失败：${settingTestError(res)}`, `Gemini model detection failed: ${settingTestError(res)}`)); return; }
-      const { models, totalListed } = readModelList(res.result);
-      setGeminiModels(models);
-      if (!payload.apiKey && payload.baseUrl === baseDraft.gemini_base_url) {
-        try { sessionStorage.setItem("wordloom:ai-gemini-models", JSON.stringify({ models, baseUrl: payload.baseUrl, revision: savedRevision })); } catch { /* storage unavailable */ }
-      }
-      if (models.length > 0) {
-        const msg = totalListed > models.length
-          ? t(`列出 ${totalListed} 个模型，已验证 ${models.length} 个可用`, `${models.length} of ${totalListed} listed models verified`)
-          : t(`${models.length} 个模型已验证`, `${models.length} model${models.length === 1 ? "" : "s"} verified`);
-        toast.success(msg);
-      } else {
-        toast.error(totalListed > 0 ? t(`列出 ${totalListed} 个模型，本次未验证到可用模型`, `Listed ${totalListed} models. None of the models tested responded.`) : t("已连接，但没有返回模型", "Connected, no models returned"));
-      }
-    } catch (e) {
-      toast.error(errorMessage(e));
-    } finally {
-      setDetectingGemini(false);
-    }
-  }, [draftValue, drafts.gemini_api_key, baseDraft.gemini_base_url, savedRevision, t]);
+  // --- Fetch model list (fast) or SSE first-token liveness verification ---
+  const probeSlotModels = useCallback(
+    async (slot: RelaySlot, verify: boolean) => {
+      const version = probeVersion.current;
+      const protocol = protocolOf(slot);
+      const baseUrl = draftValue(`${slot}_base_url`);
+      const apiKey = (drafts[`${slot}_api_key`] ?? "").trim();
 
-  const detectOpenaiModels = useCallback(async () => {
-    const version = probeVersion.current;
-    setDetectingOpenai(true);
-    try {
-      const payload: Record<string, unknown> = { target: "openaiListModels", baseUrl: draftValue("openai_base_url"), verify: true };
-      if (drafts.openai_api_key?.trim()) payload.apiKey = drafts.openai_api_key.trim();
-      const res = await apiPost<SettingTestResponse>("/api/settings/test", payload);
-      if (version !== probeVersion.current) return;
-      if (!res.ok) { toast.error(t(`OpenAI 模型识别失败：${settingTestError(res)}`, `OpenAI model detection failed: ${settingTestError(res)}`)); return; }
-      const { models, totalListed } = readModelList(res.result);
-      setOpenaiModels(models);
-      if (!payload.apiKey && payload.baseUrl === baseDraft.openai_base_url) {
-        try { sessionStorage.setItem("wordloom:ai-openai-models", JSON.stringify({ models, baseUrl: payload.baseUrl, revision: savedRevision })); } catch { /* storage unavailable */ }
+      setSlotBusy((prev) => ({ ...prev, [slot]: verify ? "verify" : "list" }));
+      try {
+        const payload: Record<string, unknown> = {
+          target: protocol === "openai" ? "openaiListModels" : "listModels",
+          slot,
+          protocol,
+          baseUrl,
+          verify,
+        };
+        if (apiKey) payload.apiKey = apiKey;
+        const existingModels = slotModels[slot].models;
+        if (verify && existingModels.length > 0) {
+          payload.models = existingModels.slice(0, 80);
+        }
+
+        const res = await apiPost<SettingTestResponse>("/api/settings/test", payload);
+        if (version !== probeVersion.current) return;
+        const label = relayName(slot);
+        if (!res.ok) {
+          toast.error(t(`${label} 拉取失败：${settingTestError(res)}`, `${label} failed: ${settingTestError(res)}`));
+          return;
+        }
+        const parsed = readModelList(res.result);
+        const nextState: SlotModelState = {
+          models: parsed.allModels,
+          statuses: verify ? parsed.statuses : {},
+          verified: verify,
+        };
+        setSlotModels((prev) => ({ ...prev, [slot]: nextState }));
+
+        if (!apiKey && baseUrl === baseDraft[`${slot}_base_url`] && protocol === baseDraft[`${slot}_protocol`]) {
+          try {
+            sessionStorage.setItem(
+              `wordloom:ai-${slot}-models`,
+              JSON.stringify({
+                models: parsed.allModels,
+                allModels: parsed.allModels,
+                statuses: nextState.statuses,
+                verified: verify,
+                baseUrl,
+                protocol,
+                revision: savedRevision,
+              }),
+            );
+          } catch { /* storage unavailable */ }
+        }
+
+        if (!verify) {
+          if (parsed.allModels.length > 0) {
+            const count = parsed.allModels.length;
+            toast.success(
+              parsed.filteredOut > 0
+                ? t(`${label}：已拉取 ${count} 个对话模型（已过滤 ${parsed.filteredOut} 个非对话模型）`, `${label}: loaded ${count} chat ${count === 1 ? "model" : "models"} (${parsed.filteredOut} non-chat filtered)`)
+                : t(`${label}：已拉取 ${count} 个模型`, `${label}: loaded ${count} ${count === 1 ? "model" : "models"}`),
+            );
+          } else {
+            toast.error(t(`${label}：已连接，但没有返回对话模型`, `${label}: connected, no chat models returned`));
+          }
+          return;
+        }
+
+        const verifiedCount = parsed.models.length;
+        const probedCount = Object.keys(parsed.statuses).length;
+        if (verifiedCount > 0) {
+          toast.success(
+            t(
+              `${label}：流式测活完成，${verifiedCount} / ${probedCount} 个模型可用（全部 ${parsed.allModels.length} 个均保留可选）`,
+              `${label}: ${verifiedCount} of ${probedCount} tested models live (${parsed.allModels.length} kept selectable)`,
+            ),
+          );
+        } else {
+          toast.error(
+            probedCount > 0
+              ? t(`${label}：测试了 ${probedCount} 个模型均未返回首包，可检查协议或密钥`, `${label}: none of ${probedCount} tested models returned a first token`)
+              : t(`${label}：没有可测试的模型`, `${label}: no models to test`),
+          );
+        }
+      } catch (e) {
+        toast.error(errorMessage(e));
+      } finally {
+        setSlotBusy((prev) => ({ ...prev, [slot]: null }));
       }
-      if (models.length > 0) {
-        const msg = totalListed > models.length
-          ? t(`列出 ${totalListed} 个模型，已验证 ${models.length} 个可用`, `${models.length} of ${totalListed} listed models verified`)
-          : t(`${models.length} 个模型已验证`, `${models.length} model${models.length === 1 ? "" : "s"} verified`);
-        toast.success(msg);
-      } else {
-        toast.error(totalListed > 0 ? t(`列出 ${totalListed} 个模型，本次未验证到可用模型`, `Listed ${totalListed} models. None of the models tested responded.`) : t("已连接，但没有返回模型", "Connected, no models returned"));
-      }
-    } catch (e) {
-      toast.error(errorMessage(e));
-    } finally {
-      setDetectingOpenai(false);
-    }
-  }, [draftValue, drafts.openai_api_key, baseDraft.openai_base_url, savedRevision, t]);
+    },
+    [baseDraft, draftValue, drafts, protocolOf, relayName, savedRevision, slotModels, t],
+  );
 
   // --- Per-route test ---
-  const testRoute = useCallback(async (routeKey: string, target: string, model: string, provider: ProviderType) => {
+  const testRoute = useCallback(async (routeKey: string, target: string, model: string, slot: RelaySlot) => {
     const version = probeVersion.current;
-    const healthKey = routeKey;
-    setTestingSingle(healthKey);
+    const protocol = protocolOf(slot);
+    setTestingSingle(routeKey);
     try {
-      const payload: Record<string, unknown> = { target, model, provider };
-      if (provider === "gemini") {
-        payload.baseUrl = draftValue("gemini_base_url");
-        if (drafts.gemini_api_key?.trim()) payload.apiKey = drafts.gemini_api_key.trim();
-      } else {
-        payload.baseUrl = draftValue("openai_base_url");
-        if (drafts.openai_api_key?.trim()) payload.apiKey = drafts.openai_api_key.trim();
-      }
+      const payload: Record<string, unknown> = {
+        target,
+        model,
+        provider: slot,
+        slot,
+        protocol,
+        baseUrl: draftValue(`${slot}_base_url`),
+      };
+      const apiKey = (drafts[`${slot}_api_key`] ?? "").trim();
+      if (apiKey) payload.apiKey = apiKey;
+
       const res = await apiPost<SettingTestResponse>("/api/settings/test", payload);
       if (version !== probeVersion.current) return;
-      setRouteHealth((prev) => ({ ...prev, [healthKey]: res }));
+      setRouteHealth((prev) => ({ ...prev, [routeKey]: res }));
       const route = ROUTES.find((item) => item.key === routeKey);
       const label = route ? t(route.label[0], route.label[1]) : routeKey;
       toast[res.ok ? "success" : "error"](
-        res.ok ? t(`${label}：${model} 已通过 ${res.latencyMs ?? ""}ms`, `${label}: ${model} OK ${res.latencyMs ?? ""}ms`)
+        res.ok
+          ? t(`${label}：${model} 已通过 ${res.latencyMs ?? ""}ms`, `${label}: ${model} OK ${res.latencyMs ?? ""}ms`)
           : t(`${label} 测试失败：${settingTestError(res)}`, `${label} test failed: ${settingTestError(res)}`),
       );
     } catch (e) {
-      const fail: SettingTestResponse = { ok: false, error: {
-        message: e instanceof Error ? e.message : "",
-        ...(e instanceof ApiError ? { status: e.status, code: e.code } : {}),
-      } };
+      const fail: SettingTestResponse = {
+        ok: false,
+        error: {
+          message: e instanceof Error ? e.message : "",
+          ...(e instanceof ApiError ? { status: e.status, code: e.code } : {}),
+        },
+      };
       if (version !== probeVersion.current) return;
-      setRouteHealth((prev) => ({ ...prev, [healthKey]: fail }));
+      setRouteHealth((prev) => ({ ...prev, [routeKey]: fail }));
       toast.error(errorMessage(e));
     } finally {
       setTestingSingle(null);
     }
-  }, [draftValue, drafts.gemini_api_key, drafts.openai_api_key, t]);
+  }, [draftValue, drafts, protocolOf, t]);
 
   const testAllRoutes = useCallback(async () => {
     setTestingAll(true);
     try {
       await Promise.allSettled(ROUTES.map((route) => {
-        const { provider, model } = resolveRoute(route, draftValue, settings?.general_model);
+        const { slot, model } = resolveRoute(route, draftValue, protocolOf, settings?.general_model);
         if (!model) return Promise.resolve();
-        return testRoute(route.key, route.testTarget, model, provider);
+        return testRoute(route.key, route.testTarget, model, slot);
       }));
     } finally {
       setTestingAll(false);
     }
-  }, [draftValue, settings, testRoute]);
+  }, [draftValue, protocolOf, settings, testRoute]);
 
   // --- Save all ---
   const saveAll = useCallback(async () => {
     setSaving(true);
     try {
-      const changes = Object.entries(drafts).filter(([key, value]) => value !== baseDraft[key] && (!key.endsWith("_api_key") || value.trim())).map(([key, value]) => ({ key, value: value.trim() }));
+      const changes = Object.entries(drafts)
+        .filter(([key, value]) => value !== baseDraft[key] && (!key.endsWith("_api_key") || value.trim()))
+        .map(([key, value]) => ({ key, value: value.trim() }));
       if (changes.length) {
         const result = await updateSetting.mutateAsync({ changes, expectedRevision: savedRevision });
         probeVersion.current++;
@@ -303,7 +466,14 @@ export function AIProvidersPage() {
         setSavedRevision(result.revision);
         const clean: Drafts = { ...drafts, gemini_api_key: "", openai_api_key: "", rime_api_key: "" };
         setBaseDraft(clean);
-        setDrafts((current) => ({ ...current, ...Object.fromEntries(Object.keys(clean).filter((key) => current[key] === drafts[key]).map((key) => [key, clean[key]])) }));
+        setDrafts((current) => ({
+          ...current,
+          ...Object.fromEntries(
+            Object.keys(clean)
+              .filter((key) => current[key] === drafts[key])
+              .map((key) => [key, clean[key]]),
+          ),
+        }));
       }
       toast.success(t("AI 配置已保存", "AI provider settings saved"));
     } catch (e) {
@@ -319,6 +489,7 @@ export function AIProvidersPage() {
     label: string,
     placeholder: string,
     candidates: string[],
+    statuses: Record<string, ModelProbeStatus>,
     helper?: string,
     allowEmpty = false,
   ) => {
@@ -330,13 +501,22 @@ export function AIProvidersPage() {
     if (current && !options.includes(current)) options.push(current);
 
     const showAll = showAllCandidates[key] ?? false;
-    const maxVisible = 6;
+    const maxVisible = 10;
     let visibleOptions = options;
     if (!showAll && options.length > maxVisible) {
       visibleOptions = options.slice(0, maxVisible);
       if (current && !visibleOptions.includes(current)) visibleOptions.push(current);
     }
     const hiddenCount = Math.max(0, options.length - visibleOptions.length);
+
+    const formatOptionLabel = (m: string) => {
+      const st = statuses[m];
+      if (!st) return m;
+      if (st.ok) return `✓ ${m}${st.latencyMs ? ` (${formatLatency(st.latencyMs)})` : ""}`;
+      if (st.reason === "no_channel") return `${m} [${t("无渠道", "no channel")}]`;
+      if (st.reason === "timeout") return `${m} [${t("超时", "timeout")}]`;
+      return `${m} [${t("异常", "error")}]`;
+    };
 
     if (!hasDetected || isManual) {
       return (
@@ -378,7 +558,7 @@ export function AIProvidersPage() {
         </div>
         <select aria-label={label} className={`${SELECT_CLASS} font-mono`} value={current} onChange={(e) => setDraft(key, e.target.value)}>
           {allowEmpty && <option value="">{t("沿用默认设置", "Inherit default")}</option>}
-          {visibleOptions.map((m) => (<option key={m} value={m}>{m}</option>))}
+          {visibleOptions.map((m) => (<option key={m} value={m}>{formatOptionLabel(m)}</option>))}
         </select>
         {helper && <div className="text-[11px] text-muted-foreground/60">{helper}</div>}
       </div>
@@ -386,7 +566,6 @@ export function AIProvidersPage() {
   };
 
   // --- Computed ---
-  // Dirty check
   const isDirty = useMemo(() => {
     if (!initialized || !settings) return false;
     return Object.entries(drafts).some(([key, value]) => value !== baseDraft[key]);
@@ -404,123 +583,189 @@ export function AIProvidersPage() {
     return <div className="p-6 text-destructive" role="alert">{t("配置加载失败", "Failed to load settings")}: {errorMessage(settingsQuery.error)}</div>;
   }
 
-  const getRouteModelKey = (routeKey: string, provider: ProviderType, suffix: string) =>
-    provider === "openai" ? `${routeKey}_openai_${suffix}` : `${routeKey}_${suffix}`;
+  const getRouteModelKey = (routeKey: string, slot: RelaySlot, suffix: string) =>
+    slot === "openai" ? `${routeKey}_openai_${suffix}` : `${routeKey}_${suffix}`;
+
+  const renderSlotSection = (slot: RelaySlot) => {
+    const proto = protocolOf(slot);
+    const hasKey = hasSavedKey(slot);
+    const baseUrl = draftValue(`${slot}_base_url`);
+    const slotState = slotModels[slot];
+    const sorted = sortSlotModels(slotState.models, slotState.statuses);
+    const verifiedCount = sorted.filter((m) => slotState.statuses[m]?.ok).length;
+    const busy = slotBusy[slot];
+    const expanded = expandedSlotModels[slot];
+    const shown = expanded ? sorted : sorted.slice(0, 18);
+    const showRelayProtocolHint = proto === "gemini" && isCustomRelayUrl(baseUrl);
+    const slotTitle = relayName(slot);
+
+    const modelsSummary = slotState.verified && Object.keys(slotState.statuses).length > 0
+      ? t(`${verifiedCount} / ${sorted.length} 可用`, `${verifiedCount} / ${sorted.length} live`)
+      : t(`已拉取 ${sorted.length} 个`, `${sorted.length} detected`);
+
+    const protocolLabel = proto === "openai"
+      ? t("OpenAI 兼容", "OpenAI-compatible")
+      : t("Gemini 原生", "Gemini Native");
+
+    return (
+      <div key={slot}>
+        <SectionHeader>{slotTitle}</SectionHeader>
+
+        <SettingRow
+          title={t("名称", "Alias")}
+          subtitle={t("可选，便于在路由里区分两个中转站", "Optional label to tell your two relays apart")}
+          value={draftValue(`${slot}_name`) || t("未命名", "Unnamed")}
+        >
+          <Input
+            aria-label={`${slotTitle} ${t("名称", "Alias")}`}
+            value={draftValue(`${slot}_name`)}
+            onChange={(e) => setDraft(`${slot}_name`, e.target.value)}
+            placeholder={slot === "gemini" ? t("例如：主中转站 / Google 官方", "e.g. Primary Relay / Google Official") : t("例如：备用中转站 / DeepSeek", "e.g. Secondary Relay / DeepSeek")}
+            className={INPUT_CLASS}
+          />
+        </SettingRow>
+
+        <SettingRow
+          title={t("接口协议", "Protocol")}
+          subtitle={t("聚合中转站建议选 OpenAI 兼容；Google 官方选 Gemini 原生", "Use OpenAI-compatible for relays; Gemini Native for Google official")}
+          value={protocolLabel}
+          defaultOpen={showRelayProtocolHint}
+        >
+          <div className="space-y-2">
+            <select
+              aria-label={`${slotTitle} ${t("接口协议", "Protocol")}`}
+              className={SELECT_CLASS}
+              value={proto}
+              onChange={(e) => setDraft(`${slot}_protocol`, e.target.value)}
+            >
+              <option value="openai">{t("OpenAI 兼容（推荐，聚合中转站通用）", "OpenAI-compatible (recommended for relays)")}</option>
+              <option value="gemini">{t("Gemini 原生（Google 官方 / 纯 Gemini 端点）", "Gemini Native (Google official / Gemini-only)")}</option>
+            </select>
+            {showRelayProtocolHint && (
+              <p className="text-[11px] leading-relaxed text-amber-700 dark:text-amber-400">
+                {t(
+                  "检测到你填了中转站地址。大多数中转站对 OpenAI 兼容协议支持最全（支持全部模型与流式输出），切换后点击下方「拉取模型」即可使用原有密钥测试。",
+                  "Custom relay detected. Most relays expose more models and cleaner streaming via OpenAI-compatible protocol — switch and click Fetch Models to test with your saved key.",
+                )}
+              </p>
+            )}
+          </div>
+        </SettingRow>
+
+        <SettingRow
+          title={t("API 密钥", "API Key")}
+          subtitle={t("留空保留已保存的密钥", "Leave empty to keep the saved key")}
+          right={<Badge variant={hasKey ? "outline" : "destructive"} className="rounded-md text-[10px]">{hasKey ? t("已保存", "Saved") : t("未设置", "Missing")}</Badge>}
+          defaultOpen={!hasKey}
+        >
+          <Input
+            type="password"
+            aria-label={`${slotTitle} ${t("API 密钥", "API Key")}`}
+            placeholder={hasKey ? t("已保存，输入以替换", "Saved, type to replace") : t("输入中转站或官方 API 密钥", "Enter relay or official API key")}
+            value={drafts[`${slot}_api_key`] ?? ""}
+            onChange={(e) => setDraft(`${slot}_api_key`, e.target.value)}
+            className={INPUT_CLASS}
+          />
+        </SettingRow>
+
+        <SettingRow
+          title={t("基础地址", "Base URL")}
+          subtitle={
+            proto === "gemini"
+              ? t("Google 官方留空；中转站填根地址", "Leave empty for Google official; enter a relay root URL")
+              : t("填中转站根地址，例如 https://api.deepseek.com 或 https://xxx/v1", "Enter relay root URL, e.g. https://api.deepseek.com or https://xxx/v1")
+          }
+          value={baseUrl || (proto === "gemini" ? t("官方 API", "official") : t("未设置", "(not set)"))}
+          defaultOpen={proto === "openai" && !baseUrl}
+        >
+          <Input
+            aria-label={`${slotTitle} ${t("基础地址", "Base URL")}`}
+            value={baseUrl}
+            onChange={(e) => setDraft(`${slot}_base_url`, e.target.value)}
+            placeholder={proto === "gemini" ? t("留空使用 Google 官方 API", "Leave empty for Google official API") : "https://api.deepseek.com"}
+            className={`${INPUT_CLASS} font-mono text-sm`}
+          />
+        </SettingRow>
+
+        <SettingRow title={t("模型列表", "Models")} value={modelsSummary}>
+          <div className="space-y-2.5">
+            {sorted.length > 0 ? (
+              <>
+                <div className="flex flex-wrap gap-1.5">
+                  {shown.map((m) => {
+                    const st = slotState.statuses[m];
+                    const tone = !st
+                      ? "border-border/60 bg-background/80 text-muted-foreground"
+                      : st.ok
+                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        : st.reason === "no_channel"
+                          ? "border-border/40 bg-muted/40 text-muted-foreground/60 line-through"
+                          : st.reason === "timeout"
+                            ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                            : "border-destructive/40 bg-destructive/10 text-destructive";
+                    const tag = !st
+                      ? null
+                      : st.ok
+                        ? formatLatency(st.latencyMs)
+                        : st.reason === "no_channel"
+                          ? t("无渠道", "no channel")
+                          : st.reason === "timeout"
+                            ? t("超时", "timeout")
+                            : st.reason === "rate_limit"
+                              ? t("限流", "rate limit")
+                              : t("异常", "error");
+                    return (
+                      <span
+                        key={m}
+                        title={st?.detail || m}
+                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] ${tone}`}
+                      >
+                        {st?.ok && <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden />}
+                        <span>{m}</span>
+                        {tag && <span className="font-sans text-[10px] opacity-80">{tag}</span>}
+                      </span>
+                    );
+                  })}
+                </div>
+                {sorted.length > 18 && (
+                  <button
+                    type="button"
+                    onClick={() => setExpandedSlotModels((prev) => ({ ...prev, [slot]: !prev[slot] }))}
+                    className="text-xs text-muted-foreground hover:text-foreground hover:underline"
+                  >
+                    {expanded
+                      ? t("收起模型列表", "Show fewer models")
+                      : t(`展开全部 ${sorted.length} 个模型`, `Show all ${sorted.length} models`)}
+                  </button>
+                )}
+              </>
+            ) : (
+              <div className="text-[11px] text-muted-foreground/60">
+                {t("点击「拉取模型」获取该中转站全部对话模型；可选再点「流式测活」标出哪些渠道当前畅通。", "Click Fetch Models to load all chat models, then optionally run Stream Check to annotate live channels.")}
+              </div>
+            )}
+          </div>
+        </SettingRow>
+
+        <div className="flex flex-wrap gap-2 py-3">
+          <Button size="sm" variant="outline" onClick={() => probeSlotModels(slot, false)} disabled={busy !== null}>
+            {busy === "list" ? <Loader2 className="size-3.5 animate-spin" /> : <Cpu className="size-3.5" />}
+            {busy === "list" ? t("正在拉取…", "Fetching…") : t("拉取模型", "Fetch Models")}
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => probeSlotModels(slot, true)} disabled={busy !== null}>
+            {busy === "verify" ? <Loader2 className="size-3.5 animate-spin" /> : <Activity className="size-3.5" />}
+            {busy === "verify" ? t("正在流式测活…", "Checking…") : t("流式测活", "Stream Check")}
+          </Button>
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="mx-auto max-w-2xl px-4 pt-6 pb-24 md:px-6">
       <h1 className="text-2xl font-semibold text-foreground">{t("AI 配置", "AI Providers")}</h1>
 
-      {/* ══════════ GEMINI CONNECTION ══════════ */}
-      <SectionHeader>{t("Gemini 连接", "Gemini Connection")}</SectionHeader>
-
-      <SettingRow
-        title={t("API 密钥", "API Key")}
-        subtitle={t("留空保留已保存的密钥", "Leave empty to keep the saved key")}
-        right={<Badge variant={hasGeminiKey ? "outline" : "destructive"} className="rounded-md text-[10px]">{hasGeminiKey ? t("已保存", "Saved") : t("未设置", "Missing")}</Badge>}
-        defaultOpen={!hasGeminiKey}
-      >
-        <Input
-          type="password"
-          aria-label={t("Gemini API 密钥", "Gemini API Key")}
-          placeholder={hasGeminiKey ? t("已保存，输入以替换", "Saved, type to replace") : t("输入 Gemini 或中转站 API 密钥", "Enter Gemini / relay API key")}
-          value={drafts.gemini_api_key ?? ""}
-          onChange={(e) => setDraft("gemini_api_key", e.target.value)}
-          className={INPUT_CLASS}
-        />
-      </SettingRow>
-
-      <SettingRow
-        title={t("基础地址", "Base URL")}
-        subtitle={t("官方 API 留空；中转站填根地址", "Leave empty for the official API; enter a relay's root URL")}
-        value={draftValue("gemini_base_url") || t("官方 API", "official")}
-      >
-        <Input
-          aria-label={t("Gemini 基础地址", "Gemini Base URL")}
-          value={draftValue("gemini_base_url")}
-          onChange={(e) => setDraft("gemini_base_url", e.target.value)}
-          placeholder={t("留空使用 Google 官方 API", "Leave empty for Google official API")}
-          className={`${INPUT_CLASS} font-mono text-sm`}
-        />
-      </SettingRow>
-
-      <SettingRow title={t("模型", "Models")} value={t(`已识别 ${geminiModels.length} 个`, `${geminiModels.length} detected`)}>
-        <div className="space-y-2">
-          {geminiModels.length > 0 ? (
-            <div className="flex flex-wrap gap-1.5">
-              {geminiModels.slice(0, 12).map((m) => (
-                <span key={m} className="rounded-md border border-border/60 bg-background/80 px-2 py-0.5 text-[11px] text-muted-foreground">{m}</span>
-              ))}
-              {geminiModels.length > 12 && <span className="rounded-md border border-border/60 bg-background/80 px-2 py-0.5 text-[11px] text-muted-foreground">{t(`另有 ${geminiModels.length - 12} 个`, `+${geminiModels.length - 12} more`)}</span>}
-            </div>
-          ) : (
-            <div className="text-[11px] text-muted-foreground/60">{t("点击下方按钮识别模型。", "Click Detect & Verify below.")}</div>
-          )}
-        </div>
-      </SettingRow>
-
-      <div className="flex flex-wrap gap-2 py-3">
-        <Button size="sm" variant="outline" onClick={detectGeminiModels} disabled={detectingGemini}>
-          {detectingGemini ? <Loader2 className="size-3.5 animate-spin" /> : <Cpu className="size-3.5" />}
-          {detectingGemini ? t("正在识别…", "Detecting…") : t("识别并验证", "Detect & Verify")}
-        </Button>
-      </div>
-
-      {/* ══════════ OPENAI CONNECTION ══════════ */}
-      <SectionHeader>{t("OpenAI 兼容连接", "OpenAI-Compatible Connection")}</SectionHeader>
-
-      <SettingRow
-        title={t("API 密钥", "API Key")}
-        subtitle={t("DeepSeek / GLM / Kimi / 中转站的密钥", "API key for DeepSeek / GLM / Kimi / a relay")}
-        right={<Badge variant={hasOpenaiKey ? "outline" : "destructive"} className="rounded-md text-[10px]">{hasOpenaiKey ? t("已保存", "Saved") : t("未设置", "Missing")}</Badge>}
-        defaultOpen={!hasOpenaiKey}
-      >
-        <Input
-          type="password"
-          aria-label={t("OpenAI API 密钥", "OpenAI API Key")}
-          placeholder={hasOpenaiKey ? t("已保存，输入以替换", "Saved, type to replace") : t("输入 OpenAI 兼容 API 密钥", "Enter OpenAI-compatible API key")}
-          value={drafts.openai_api_key ?? ""}
-          onChange={(e) => setDraft("openai_api_key", e.target.value)}
-          className={INPUT_CLASS}
-        />
-      </SettingRow>
-
-      <SettingRow
-        title={t("基础地址", "Base URL")}
-        subtitle={t("例如 https://api.deepseek.com", "For example, https://api.deepseek.com")}
-        value={draftValue("openai_base_url") || t("未设置", "(not set)")}
-        defaultOpen={!draftValue("openai_base_url")}
-      >
-        <Input
-          aria-label={t("OpenAI 基础地址", "OpenAI Base URL")}
-          value={draftValue("openai_base_url")}
-          onChange={(e) => setDraft("openai_base_url", e.target.value)}
-          placeholder="https://api.deepseek.com"
-          className={`${INPUT_CLASS} font-mono text-sm`}
-        />
-      </SettingRow>
-
-      <SettingRow title={t("模型", "Models")} value={t(`已识别 ${openaiModels.length} 个`, `${openaiModels.length} detected`)}>
-        <div className="space-y-2">
-          {openaiModels.length > 0 ? (
-            <div className="flex flex-wrap gap-1.5">
-              {openaiModels.slice(0, 12).map((m) => (
-                <span key={m} className="rounded-md border border-border/60 bg-background/80 px-2 py-0.5 text-[11px] text-muted-foreground">{m}</span>
-              ))}
-              {openaiModels.length > 12 && <span className="rounded-md border border-border/60 bg-background/80 px-2 py-0.5 text-[11px] text-muted-foreground">{t(`另有 ${openaiModels.length - 12} 个`, `+${openaiModels.length - 12} more`)}</span>}
-            </div>
-          ) : (
-            <div className="text-[11px] text-muted-foreground/60">{t("点击下方按钮识别模型。", "Click Detect & Verify below.")}</div>
-          )}
-        </div>
-      </SettingRow>
-
-      <div className="flex flex-wrap gap-2 py-3">
-        <Button size="sm" variant="outline" onClick={detectOpenaiModels} disabled={detectingOpenai}>
-          {detectingOpenai ? <Loader2 className="size-3.5 animate-spin" /> : <Cpu className="size-3.5" />}
-          {detectingOpenai ? t("正在识别…", "Detecting…") : t("识别并验证", "Detect & Verify")}
-        </Button>
-      </div>
+      {SLOTS.map(renderSlotSection)}
 
       {/* ══════════ MODEL ROUTING ══════════ */}
       <SectionHeader>{t("模型路由", "Model Routing")}</SectionHeader>
@@ -534,11 +779,15 @@ export function AIProvidersPage() {
 
       {ROUTES.map((route) => {
         const follows = "inherits" in route;
-        const { provider, model } = resolveRoute(route, draftValue, settings?.general_model);
-        const models = provider === "openai" ? openaiModels : geminiModels;
-        const candidates = roleCandidates(models, follows ? route.inherits : route.key);
-        const primaryKey = getRouteModelKey(route.key, provider, "model");
-        const fallbackKey = getRouteModelKey(route.key, provider, "fallback_model");
+        const { slot, protocol, model } = resolveRoute(route, draftValue, protocolOf, settings?.general_model);
+        const currentSlotState = slotModels[slot];
+        const candidates = roleCandidates(
+          currentSlotState.models,
+          currentSlotState.statuses,
+          follows ? route.inherits : route.key,
+        );
+        const primaryKey = getRouteModelKey(route.key, slot, "model");
+        const fallbackKey = getRouteModelKey(route.key, slot, "fallback_model");
         const runtimeModel = model || t("未设置", "(not set)");
         const health = (settings?._revision ?? "") === savedRevision ? routeHealth[route.key] : undefined;
         const healthLabel = health
@@ -546,6 +795,7 @@ export function AIProvidersPage() {
             ? `${health.latencyMs ?? ""}ms`
             : settingTestError(health).slice(0, 40)
           : null;
+        const badgeLabel = relayName(slot, false);
 
         return (
           <SettingRow
@@ -562,7 +812,7 @@ export function AIProvidersPage() {
                   onClick={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    testRoute(route.key, route.testTarget, model, provider);
+                    testRoute(route.key, route.testTarget, model, slot);
                   }}
                   className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-40 transition-colors focus-visible:outline-2 focus-visible:outline-ring"
                 >
@@ -574,29 +824,51 @@ export function AIProvidersPage() {
                     {healthLabel}
                   </span>
                 )}
-                <Badge variant="outline" className="rounded-md text-[10px]">{provider}</Badge>
+                <Badge variant="outline" className="rounded-md text-[10px]">{badgeLabel}</Badge>
                 <span className="min-w-0 max-w-[220px] truncate text-[12px] text-muted-foreground" title={runtimeModel}>{runtimeModel}</span>
               </div>
             }
           >
             <div className="space-y-3">
               <div className="space-y-1.5">
-                <div className="text-[13px] font-medium text-foreground">{t("提供方", "Provider")}</div>
+                <div className="text-[13px] font-medium text-foreground">{t("中转站", "Relay")}</div>
                 <select
                   className={SELECT_CLASS}
-                  aria-label={t(`${route.label[0]}提供方`, `${route.label[1]} Provider`)}
-                  value={follows ? draftValue(`${route.key}_provider`) : provider}
+                  aria-label={t(`${route.label[0]}中转站`, `${route.label[1]} Provider`)}
+                  value={follows ? draftValue(`${route.key}_provider`) : slot}
                   onChange={(e) => setDraft(`${route.key}_provider`, e.target.value)}
                 >
                   {follows && <option value="">{t("沿用词卡", "Inherit Cards")}</option>}
-                  {PROVIDERS.map((p) => (<option key={p} value={p}>{p === "gemini" ? "Gemini" : t("OpenAI 兼容", "OpenAI-compatible")}</option>))}
+                  {SLOTS.map((s) => (
+                    <option key={s} value={s}>
+                      {relayName(s)} ({protocolOf(s) === "openai" ? "OpenAI" : "Gemini"})
+                    </option>
+                  ))}
                 </select>
               </div>
-              {modelField(primaryKey, t("主模型", "Primary Model"), provider === "gemini" || follows ? t("留空沿用默认设置", "Leave empty to inherit") : t("例如 deepseek-chat", "e.g. deepseek-chat"), candidates, undefined, provider === "gemini" || follows)}
+              {modelField(
+                primaryKey,
+                t("主模型", "Primary Model"),
+                (slot === "gemini" && protocol === "gemini") || follows
+                  ? t("留空沿用默认设置", "Leave empty to inherit")
+                  : t("例如 deepseek-chat", "e.g. deepseek-chat"),
+                candidates,
+                currentSlotState.statuses,
+                undefined,
+                (slot === "gemini" && protocol === "gemini") || follows,
+              )}
               {"once" in route ? (
                 <div className="text-[11px] text-muted-foreground/60">{t("这条路由使用上面选定的模型，没有后备模型。", "This route uses the selected model without a fallback.")}</div>
               ) : (
-                modelField(fallbackKey, t("后备模型", "Fallback Model"), t("可选", "Optional"), candidates, t("主模型失败后尝试。", "Used when the primary model fails."), true)
+                modelField(
+                  fallbackKey,
+                  t("后备模型", "Fallback Model"),
+                  t("可选", "Optional"),
+                  candidates,
+                  currentSlotState.statuses,
+                  t("主模型失败后尝试。", "Used when the primary model fails."),
+                  true,
+                )
               )}
             </div>
           </SettingRow>

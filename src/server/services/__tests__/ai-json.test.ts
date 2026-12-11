@@ -32,7 +32,7 @@ import { hashSessionId } from "../../middleware/auth.js";
 import { generateJson } from "../ai-router.js";
 import type { ExpressionDetail } from "../../../shared/expressions.js";
 
-type FetchInit = { body?: string; signal?: AbortSignal };
+type FetchInit = { body?: string; signal?: AbortSignal; headers?: Record<string, string> };
 const gateway = vi.fn<(url: string, init: FetchInit) => Promise<Response>>();
 const chat = (content: string) =>
   new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: 200 });
@@ -112,11 +112,35 @@ describe("where a route's JSON call goes", () => {
     expect(gateway.mock.calls[0][0]).toBe("https://gateway.test/v1/chat/completions");
     expect(sent()).toEqual({
       model,
+      stream: true,
       messages: [
         { role: "system", content: expect.stringMatching(/^Return one JSON object\.\n\nRespond in JSON only/) },
         { role: "user", content: CALL.user },
       ],
     });
+    expect(gemini).not.toHaveBeenCalled();
+  });
+
+  it("routes slot 1 (gemini slot) through OpenAI-compatible SSE when gemini_protocol is openai", async () => {
+    await configure({
+      gemini_api_key: "slot1-secret",
+      gemini_base_url: "https://relay1.test",
+      gemini_protocol: "openai",
+      cards_provider: "gemini",
+      cards_model: "kimi-k3",
+    });
+    const sseBody = [
+      'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"{\\"ok\\":"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"true}"}}]}\n\n',
+      "data: [DONE]\n\n",
+    ].join("");
+    gateway.mockResolvedValue(new Response(sseBody, { status: 200, headers: { "content-type": "text/event-stream" } }));
+    expect(await generateJson("expressions", CALL)).toEqual({ ok: true });
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(gateway.mock.calls[0][0]).toBe("https://relay1.test/v1/chat/completions");
+    expect((gateway.mock.calls[0][1]?.headers as Record<string, string>)?.Authorization).toBe("Bearer slot1-secret");
+    expect(sent()).toMatchObject({ model: "kimi-k3", stream: true });
     expect(gemini).not.toHaveBeenCalled();
   });
 
@@ -319,24 +343,34 @@ describe("the expression library on the real channel", () => {
 
   it("talks through the gateway the cards route uses, and keeps a failed turn out of the log and the tables", async () => {
     await configure(GATEWAY);
-    gateway.mockResolvedValue(chat(JSON.stringify({ reply: "That sounds like a long week." })));
+    const sse = (content: string) =>
+      new Response(
+        `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\ndata: [DONE]\n\n`,
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    gateway.mockResolvedValue(sse("That sounds like a long week."));
     const res = await post("/api/expressions/talk", { said: `想说 ${MARKER}` });
     expect(res.status).toBe(201);
-    expect(await res.json()).toMatchObject({ said: `想说 ${MARKER}`, reply: "That sounds like a long week.", mine: [] });
+    expect(await res.json()).toMatchObject({
+      said: `想说 ${MARKER}`,
+      reply: "That sounds like a long week.",
+      coached: false,
+      usedExpressions: [],
+    });
 
     // The message went out in the user message, and only there.
     expect(gateway).toHaveBeenCalledTimes(1);
     const { model, messages } = sent();
     expect(model).toBe("cards-m");
     expect(messages[0].content).not.toContain(MARKER);
-    expect(JSON.parse(messages[1].content)).toEqual({ said: `想说 ${MARKER}`, history: [], index: "" });
+    expect(JSON.parse(messages[1].content)).toEqual({ said: `想说 ${MARKER}`, history: [] });
 
-    // A gateway that quotes the request it rejected, then a model that answers in prose about it.
+    // A gateway that quotes the request it rejected, then an empty stream reply.
     gateway.mockImplementation(async (_url, init) =>
       new Response(JSON.stringify({ error: { message: `Rejected: ${init.body}` } }), { status: 400 }),
     );
-    for (const prose of [undefined, `You said "${MARKER}". Here is my reply.`]) {
-      if (prose) gateway.mockResolvedValue(chat(prose));
+    for (const empty of [false, true]) {
+      if (empty) gateway.mockResolvedValue(sse("   "));
       const failed = await post("/api/expressions/talk", { said: `再说 ${MARKER}` });
       expect(failed.status).toBe(502);
       expect(await failed.json()).toEqual({ error: "No answer", code: "TALK_FAILED", reason: "failed" });
@@ -344,6 +378,6 @@ describe("the expression library on the real channel", () => {
     expect(printed()).toContain("[expressions] talk failed: failed");
     expect(printed()).not.toContain(MARKER);
     expect(await db.select().from(talkTurns).all()).toHaveLength(1);
-    expect(await db.select().from(encounters).all()).toHaveLength(1);
+    expect(await db.select().from(encounters).all()).toHaveLength(0);
   });
 });

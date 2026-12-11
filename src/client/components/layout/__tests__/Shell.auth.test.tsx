@@ -136,7 +136,7 @@ describe("Shell sign-out", () => {
     id: 5, status: "seen", masked: false, text: "It dawned on me.", focus: null, intent: null, intentBy: null,
     sourceType: null, sourceTitle: null, occurredAt: null, createdAt: 0, updatedAt: 0,
   };
-  const NUMBERS = { produced: 1, testableDays: 2, attemptDays: 1, since: 0, judgeAt: 28 * 86_400_000 };
+  const NUMBERS = { active: 2, due: 1, produced: 1, graduated: 0, usedInTalk: 0 };
 
   function renderSignedIn(logoutStatus: number, home = <p>home</p>) {
     vi.stubGlobal(
@@ -186,7 +186,7 @@ describe("Shell sign-out", () => {
     expect(queryClient.getQueryData(["expressions"])).toEqual({ expressions: [KEPT] });
     expect(queryClient.getQueryData(["expressions", KEPT.id])).toBeDefined();
     // The numbers follow the list, so they too are on screen and in the cache when the session ends.
-    expect(await screen.findByText(/用出过 1 条/)).toBeInTheDocument();
+    expect(await screen.findByText(/已用出 1 条/)).toBeInTheDocument();
     expect(queryClient.getQueryData(["expressions", "stats"])).toEqual(NUMBERS);
 
     fireEvent.click(screen.getByRole("button", { name: "退出登录" }));

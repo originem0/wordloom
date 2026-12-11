@@ -4,7 +4,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useCards, useGenerateDeep, useMissingDeep } from "../useCards";
-import { EXPRESSIONS_KEY, useAnnotate, useAttempt, useDeleteExpression, useExpression, useExpressions, useReveal, useScene, useStats, useTry } from "../useExpressions";
+import {
+  EXPRESSIONS_KEY, useAnnotate, useAttempt, useCoachTurn, useDeleteExpression, useExpression, useExpressions,
+  usePractice, useReviewThread, useScene, useStats, useTry, useUpdateThreadFocus,
+} from "../useExpressions";
 import { useSettings } from "../useSettings";
 
 let client: QueryClient;
@@ -138,6 +141,33 @@ describe("generating a deep layer", () => {
     expect(requested()).toEqual(["/api/cards/7/deep?async=1"]);
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["cards"] });
   });
+
+  it("cancels an active deep job cleanly without surfacing an error", async () => {
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    vi.mocked(fetch).mockImplementation((url) => {
+      if (url === "/api/cards/7/deep?async=1") {
+        return Promise.resolve(new Response(JSON.stringify({ jobId: "job-deep-7" }), { status: 202 }));
+      }
+      if (url === "/api/jobs/job-deep-7") {
+        return Promise.resolve(new Response(JSON.stringify({ status: "running" }), { status: 200 }));
+      }
+      if (url === "/api/jobs/job-deep-7/cancel") {
+        return Promise.resolve(new Response(JSON.stringify({ id: "job-deep-7", status: "cancelled" }), { status: 200 }));
+      }
+      return Promise.resolve(new Response("{}", { status: 200 }));
+    });
+
+    const { result } = renderHook(() => useGenerateDeep(), { wrapper });
+    result.current.mutate(7);
+    await waitFor(() => expect(result.current.canCancel).toBe(true));
+
+    await result.current.cancel();
+    await waitFor(() => expect(result.current.isPending).toBe(false));
+    expect(requested()).toContain("/api/jobs/job-deep-7/cancel");
+    expect(result.current.isError).toBe(false);
+    expect(result.current.data).toBeNull();
+    expect(invalidate).not.toHaveBeenCalled();
+  });
 });
 
 // Every write answers with the entry as it now is, and that answer is kept:
@@ -198,28 +228,31 @@ describe("a write to the expression library", () => {
 // else. A revealed entry left in the cache would be shown a second time with
 // no row on its timeline to say so.
 describe("an act on the expression library", () => {
-  const MASKED = { id: 7, masked: true, text: null, intent: "想说：我突然明白了" };
-  const REVEALED = { id: 7, masked: false, text: "It dawned on me.", intent: "想说：我突然明白了" };
-  const cached = () => JSON.stringify(client.getQueryCache().findAll().map((query) => query.state.data));
+  const ENTRY = { id: 7, masked: false, text: "It dawned on me.", intent: "想说：我突然明白了" };
 
-  it("hands a revealed entry to the caller, keeps it out of the cache, and reads again what is on screen", async () => {
+  it("posts practice, coach, focus, and review requests and refreshes active queries", async () => {
     vi.mocked(fetch).mockImplementation(async (url) => {
-      const body = url === "/api/expressions" ? { expressions: [MASKED] } : url === "/api/expressions/7/reveal" ? REVEALED : MASKED;
+      const body = url === "/api/expressions" ? { expressions: [ENTRY] } : { ok: true };
       return new Response(JSON.stringify(body), { status: 200 });
     });
-    const page = renderHook(() => ({ list: useExpressions(true), open: useExpression(7), reveal: useReveal() }), { wrapper });
-    await waitFor(() => expect(page.result.current.open.isSuccess && page.result.current.list.isSuccess).toBe(true));
+    const page = renderHook(() => ({
+      list: useExpressions(true),
+      practice: usePractice(),
+      coach: useCoachTurn(),
+      focus: useUpdateThreadFocus(),
+      review: useReviewThread(),
+    }), { wrapper });
+    await waitFor(() => expect(page.result.current.list.isSuccess).toBe(true));
 
-    expect(await page.result.current.reveal.mutateAsync({ id: 7, cue: "masked" })).toEqual(REVEALED);
-    const [, init] = vi.mocked(fetch).mock.calls.find(([url]) => url === "/api/expressions/7/reveal")!;
-    expect(JSON.parse(String(init?.body))).toEqual({ cue: "masked" });
+    await page.result.current.practice.mutateAsync({ expressionIds: [7], text: "It dawned on me." });
+    await page.result.current.coach.mutateAsync(11);
+    await page.result.current.focus.mutateAsync({ thread: 100, focusIds: [7] });
+    await page.result.current.review.mutateAsync(100);
 
-    await waitFor(() => expect(requested()).toHaveLength(5));
-    expect(requested().slice(3).sort()).toEqual(["/api/expressions", "/api/expressions/7"]);
-    await waitFor(() => expect(client.isFetching()).toBe(0));
-    expect(client.getQueryData([...EXPRESSIONS_KEY, 7])).toEqual(MASKED);
-    expect(cached()).not.toContain("dawned");
-    // Nor does it wait in the mutation cache once whoever asked is gone.
+    expect(requested()).toContain("/api/expressions/practice");
+    expect(requested()).toContain("/api/expressions/talk/turn/11/coach");
+    expect(requested()).toContain("/api/expressions/talk/100/focus");
+    expect(requested()).toContain("/api/expressions/talk/100/review");
     page.unmount();
     await waitFor(() => expect(client.getMutationCache().getAll()).toEqual([]));
   });
@@ -228,7 +261,7 @@ describe("an act on the expression library", () => {
     let answerAttempt!: (response: Response) => void;
     vi.mocked(fetch).mockImplementation((url) =>
       url === "/api/expressions"
-        ? Promise.resolve(new Response(JSON.stringify({ expressions: [MASKED] }), { status: 200 }))
+        ? Promise.resolve(new Response(JSON.stringify({ expressions: [ENTRY] }), { status: 200 }))
         : new Promise<Response>((resolve) => (answerAttempt = resolve)),
     );
     const page = renderHook(() => ({ list: useExpressions(true), attempt: useAttempt() }), { wrapper });

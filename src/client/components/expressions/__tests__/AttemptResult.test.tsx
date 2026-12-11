@@ -12,7 +12,8 @@ vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 const ANSWER = { text: "It dawned on me that I was wrong.", focus: "dawned on", gloss: "to become clear to someone" };
 
 const judged = (over: Partial<AttemptResponse> = {}): AttemptResponse => ({
-  encounterId: 31, status: "done", verdict: "used", outcome: "pass", overturned: false, rewrites: [], answer: ANSWER, intent: null, ...over,
+  encounterId: 31, status: "done", verdict: "used", outcome: "pass", overturned: false,
+  comparison: null, rewrites: [], answer: ANSWER, intent: null, counted: true, nextDueAt: null, ...over,
 });
 
 /** What the server is to answer to the next request, and every request that was sent. */
@@ -34,12 +35,12 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllGlobals());
 
-function show(result: AttemptResponse) {
+function show(result: AttemptResponse, expressionId?: number) {
   const onChange = vi.fn();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <AttemptResult result={result} onChange={onChange} />
+      <AttemptResult result={result} expressionId={expressionId} onChange={onChange} />
     </QueryClientProvider>,
   );
   return onChange;
@@ -65,13 +66,19 @@ describe("a judgement", () => {
     expect(screen.getByText(/补注 · AI 写的/)).toHaveTextContent("to become clear to someone");
   });
 
-  // After a miss that had only the fresh scene the server holds the English
-  // back and sends the intent: the next try is made with that hint.
-  it("gives the hint instead of the answer when the answer was withheld", () => {
-    show(judged({ verdict: "conveyed", outcome: "fail", answer: null, intent: "想说：我突然明白了" }));
-    expect(screen.getByText(/想说：我突然明白了/)).toBeInTheDocument();
-    expect(document.querySelector("mark")).toBeNull();
-    expect(document.body.textContent).not.toContain("dawned");
+  it("shows comparison, answer, counted badge, and snooze button on conveyed non-counted attempts", async () => {
+    show(judged({
+      verdict: "conveyed",
+      outcome: "fail",
+      counted: false,
+      comparison: "You expressed the idea clearly, though without the target idiom.",
+    }), 7);
+    expect(screen.getByText("You expressed the idea clearly, though without the target idiom.")).toBeInTheDocument();
+    expect(screen.getByText("未计入推进（跟写或未用上）")).toBeInTheDocument();
+    expect(document.querySelector("mark")).toHaveTextContent("dawned on");
+    fireEvent.click(screen.getByRole("button", { name: "明天再练这条" }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({ method: "PATCH", url: "/api/expressions/7" });
   });
 
   it("treats what the model and the user wrote as text, never as markup", () => {
@@ -123,7 +130,7 @@ describe("overturning a judgement", () => {
 // The sentence was saved before the model was asked. When no judgement came
 // back nothing is counted, and the same row is judged again on request.
 describe("a judgement that did not come back", () => {
-  const PENDING = judged({ status: "failed", verdict: null, outcome: null, answer: null });
+  const PENDING = judged({ status: "failed", verdict: null, outcome: null, counted: false });
 
   it("says the sentence is kept and not counted, and offers nothing to overturn", () => {
     show(PENDING);

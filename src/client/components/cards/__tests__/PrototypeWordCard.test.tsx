@@ -9,7 +9,15 @@ import { useAppStore } from "@/client/store";
 import { useReadingStore } from "@/client/store/reading";
 
 let isAdmin: boolean;
-let deep: { isPending: boolean; isError: boolean; data: unknown; error?: Error };
+let deep: {
+  isPending: boolean;
+  isError: boolean;
+  data: unknown;
+  error?: Error;
+  cancel?: () => void;
+  canCancel?: boolean;
+  isCancelling?: boolean;
+};
 const mutate = vi.fn();
 
 vi.mock("@/client/hooks/useCards", () => ({
@@ -129,6 +137,15 @@ describe("a card without a deep layer", () => {
     render(<PrototypeWordCard card={bare()} />, { wrapper: MemoryRouter });
     expect(screen.getByText("正在生成深度分析…")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "生成深度分析" })).toBeNull();
+  });
+
+  it("lets the admin cancel a running deep generation", () => {
+    isAdmin = true;
+    const cancel = vi.fn();
+    deep = { isPending: true, isError: false, data: null, cancel, canCancel: true, isCancelling: false };
+    render(<PrototypeWordCard card={bare()} />, { wrapper: MemoryRouter });
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 
   it("says why an attempt failed and offers another", () => {

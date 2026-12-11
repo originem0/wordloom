@@ -6,16 +6,18 @@ import { toast } from "sonner";
 import { Button } from "@/client/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogTitle } from "@/client/components/ui/dialog";
 import { Input } from "@/client/components/ui/input";
-import { useAnnotate, useDeleteExpression, useExpression, usePatchExpression, useReveal, useWritePassageNote } from "@/client/hooks/useExpressions";
+import { useAnnotate, useDeleteExpression, useExpression, usePatchExpression, useWritePassageNote } from "@/client/hooks/useExpressions";
 import { ApiError } from "@/client/lib/api";
 import {
-  EXPRESSION_LIMITS, type Cue, type EncounterKind, type EncounterView, type ExpressionDetail, type ExpressionPatch, type IntentBy, type PassageNoteChange,
+  EXPRESSION_LIMITS, type Cue, type EncounterKind, type EncounterView, type ExpressionDetail, type ExpressionPatch, type IntentBy, type PassageNoteChange, type PassageRange,
 } from "@/shared/expressions";
-import { AREA_CLASS, sourceLabel, verdictLabel, day } from "./shared";
+import { AREA_CLASS, sourceLabel, verdictLabel, day, shortDay } from "./shared";
 import { errorMessage, useI18n } from "@/client/lib/i18n";
 import { ExpressionNotes } from "./ExpressionNotes";
 import { PassageReader } from "./PassageReader";
 import "./expression-detail.css";
+
+const DAY_MS = 86_400_000;
 
 /** Local time to the minute, as a datetime-local input takes it: the UTC form of the instant moved by the zone's offset. */
 const localMinute = (ms: number) => new Date(ms - new Date(ms).getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
@@ -49,14 +51,9 @@ const KIND_LABELS: Record<EncounterKind, readonly [string, string]> = {
 };
 // What had been on screen before an attempt was written.
 const HINT_LABELS: Partial<Record<Cue, readonly [string, string]>> = {
-  none: ["只有新情境", "Only a new situation"], need: ["有提示句", "Cue provided"], scene: ["看了原场景", "Original context shown"], revealed: ["看过答案", "Answer seen"],
+  none: ["只有新情境", "Only a new situation"], need: ["独立回想", "Independent recall"], scene: ["看了原场景", "Original context shown"], revealed: ["跟写热身", "Warm-up after peeking"],
 };
 
-/**
- * One row of the timeline: what happened, when and how it counted, then what
- * the row holds. Of a masked entry the server sends only the first of the two,
- * so nothing here has to decide what may be shown.
- */
 function TimelineRow({ row, own, first }: { row: EncounterView; own: string | null; first: boolean }) {
   const { t } = useI18n();
   const tried = row.kind === "attempt";
@@ -68,7 +65,6 @@ function TimelineRow({ row, own, first }: { row: EncounterView; own: string | nu
         row.previousFocus !== undefined && (row.previousFocus ?? t("整句", "Whole sentence")),
         day(row.occurredAt ?? row.createdAt), t(...KIND_LABELS[row.kind]), tried && hint && t(...hint),
         tried && (row.outcome === "pass" ? t("算用上", "Counts as used") : row.outcome === "fail" ? t("不算", "Does not count") : t("没判", "Not judged")), said?.overturned && t("你改过", "Changed by you"),
-        row.kind === "looked_up" && row.cue === "masked" && t("遮着给的", "Shown masked"), row.kind === "reveal" && row.cue !== "masked" && t("放弃", "Gave up"),
         row.sourceType && sourceLabel(row.sourceType), row.sourceTitle, row.sourceLocator,
       ].filter(Boolean).join(" · ")}
       {[
@@ -77,16 +73,20 @@ function TimelineRow({ row, own, first }: { row: EncounterView; own: string | nu
         // A `met` row repeats the entry's own sentence unless it was met in other words.
         (row.kind !== "met" || row.text !== own) && row.text, row.myAttempt && `${t("试写：", "Your attempt: ")}${row.myAttempt}`, said && `${t("题面：", "Prompt: ")}${said.prompt}`,
         said?.status === "done" && verdictLabel(said.used ? "used" : said.conveyed ? "conveyed" : "missed"),
+        said?.comparison,
         ...(said?.rewrites ?? []).map((r) => `${r.from} → ${r.to}${t("（", " (")}${r.why}${t("）", ")")}`),
       ].map((line, i) => line && <span key={i} className="block pl-3">{line}</span>)}
     </li>
   );
 }
 
-function DetailToolbar({ children }: { children?: ReactNode }) {
+function DetailToolbar({ status, children }: { status?: ReactNode; children?: ReactNode }) {
   const { t } = useI18n();
   return <div className="expression-toolbar">
-    <DialogTitle className="text-sm font-medium">{t("表达详情", "Expression details")}</DialogTitle>
+    <div className="expression-toolbar-title">
+      <DialogTitle className="text-sm font-medium">{t("表达详情", "Expression details")}</DialogTitle>
+      {status}
+    </div>
     <div className="flex items-center gap-1">
       {children}
       <DialogClose asChild><Button size="icon" className="min-h-11 min-w-11" variant="ghost" aria-label={t("关闭", "Close")}><X aria-hidden="true" /></Button></DialogClose>
@@ -94,29 +94,18 @@ function DetailToolbar({ children }: { children?: ReactNode }) {
   </div>;
 }
 
-function Detail({ e, glossing, draft, focusCue, unsavedRef, passageDirty, reload, onDeleted }: {
-  e: ExpressionDetail; glossing: boolean; draft: boolean; focusCue: boolean; unsavedRef: RefObject<boolean>;
+function Detail({ e, glossing, focusCue, unsavedRef, passageDirty, reload, onDeleted }: {
+  e: ExpressionDetail; glossing: boolean; focusCue: boolean; unsavedRef: RefObject<boolean>;
   passageDirty: RefObject<boolean>; reload: () => void; onDeleted: () => void;
 }) {
   const { t } = useI18n();
   const patch = usePatchExpression();
   const annotate = useAnnotate();
-  const reveal = useReveal();
   const remove = useDeleteExpression();
   const passage = useWritePassageNote();
   const [passageEditing, setPassageEditing] = useState(false);
   const busy = patch.isPending || remove.isPending || passage.isPending;
   const writing = busy || passageEditing;
-  // What 看答案 answered with. Held here and nowhere else: the next read is
-  // masked again, so leaving the dialog drops the answer, and another look is
-  // another request, which writes another row.
-  const [revealed, setRevealed] = useState<ExpressionDetail | null>(null);
-  const full = revealed && e.masked && revealed.targetVersion === e.targetVersion ? revealed : e;
-  const answerStart = useRef<HTMLElement>(null);
-  const readingAnswer = full === revealed;
-  useEffect(() => {
-    if (readingAnswer) answerStart.current?.focus();
-  }, [readingAnswer]);
   const when = e.occurredAt ?? e.createdAt;
   const [base, setBase] = useState(e);
   const [focusRange, setFocusRange] = useState(e.focusRange ?? null);
@@ -124,47 +113,37 @@ function Detail({ e, glossing, draft, focusCue, unsavedRef, passageDirty, reload
   const [focus, setFocus] = useState(e.focus ?? "");
   const [at, setAt] = useState(localMinute(when));
   const [editing, setEditing] = useState(false);
-  const [cueEditing, setCueEditing] = useState(focusCue && !e.masked);
+  const [cueEditing, setCueEditing] = useState(focusCue);
   const cueToggle = useRef<HTMLButtonElement>(null);
   const [customFocus, setCustomFocus] = useState(false);
-  // After a reveal the local form still belongs to the masked entry. Read the
-  // answer itself, without making its withheld fields editable or cacheable.
-  const visibleFocus = e.masked ? full.focus : focus;
-  const visibleRange = e.masked ? full.focusRange : focusRange;
-  const visibleNote = e.masked ? full.note : note;
-  const excerptOnly = isSourceExcerpt(e.masked ? full.note : base.note, full.text);
-  const passageNotes = full.passageNotes ?? [];
-  const original = full.text;
-  const practiceOptions = original === null ? [] : passageNotes.map(({ start, end }) => ({ start, end, text: original.slice(start, end) })).filter((o) => o.text.length <= EXPRESSION_LIMITS.focus);
+
+  const excerptOnly = isSourceExcerpt(base.note, e.text);
+  const passageNotes = e.passageNotes ?? [];
+  const original = e.text;
+  const practiceOptions = passageNotes
+    .map(({ start, end }) => ({ start, end, text: original.slice(start, end) }))
+    .filter((o) => o.text.length <= EXPRESSION_LIMITS.focus);
   const optionKey = (o: typeof practiceOptions[number]) => `${o.start}:${o.end}`;
-  const selected = practiceOptions.find((o) => o.text === visibleFocus && (visibleRange == null || o.start === visibleRange.start));
+  const selected = practiceOptions.find((o) => o.text === focus && (focusRange == null || o.start === focusRange.start));
+
   // Oldest first: the earliest `met` row is the scene the entry came from.
-  const scene = full.timeline.find((row) => row.kind === "met");
-  // What the user wanted to say when the entry was kept (the need in 找, their
-  // own line above a pasted passage) is offered as its 提示句, on the one line
-  // the field holds. Offered, not saved: left as it is, it is no edit, and only
-  // 放进想用 sends it.
-  const suggested = (e.masked ? "" : scene?.textBefore ?? "").replace(/\s+/g, " ").trim().slice(0, EXPRESSION_LIMITS.intent);
-  const [intent, setIntent] = useState(e.intent ?? suggested);
-  // Who wrote the 提示句 is kept with it: the kinds are compared by how often
-  // they lead to a pass. One that 帮我起草 filled in is the AI's from then on,
-  // however much of it was rewritten: the draft has been read.
+  const scene = e.timeline.find((row) => row.kind === "met");
+  const suggested = (scene?.textBefore ?? "").replace(/\s+/g, " ").trim().slice(0, EXPRESSION_LIMITS.intent);
+  const [intent, setIntent] = useState(e.intent ?? "");
   const [drafted, setDrafted] = useState(false);
+
+  // Changing practice focus keeps any existing cue intact.
   const changeFocus = (text: string, range: ExpressionDetail["focusRange"] = null) => {
     if (text === focus && range?.start === focusRange?.start) return;
-    // A saved or model-drafted cue describes the previous practice target.
-    if (intent === (base.intent ?? suggested) || drafted) setIntent("");
-    setDrafted(false);
     setFocus(text);
     setFocusRange(range);
   };
+
   const fill = (text: string) => {
     setIntent(text);
     setDrafted(true);
   };
-  // An entry can have its gloss and still no intent of the AI's: one that gave
-  // the target away was dropped. 帮我起草 is then the retry of 补注, which
-  // fills only what is empty.
+
   const drawUp = () =>
     e.aiIntent
       ? fill(e.aiIntent)
@@ -172,21 +151,21 @@ function Detail({ e, glossing, draft, focusCue, unsavedRef, passageDirty, reload
           onSuccess: (now) => (now.aiIntent ? fill(now.aiIntent) : toast.info(t("这次没有起草出来：可以再点一次，或者自己写一句", "No cue was drafted. Try again or write one yourself."))),
           onError: (err) => toast.error(t(`没有起草成：${errorMessage(err)}`, `Could not draft a cue: ${errorMessage(err)}`)),
         });
+
   const intentBy: IntentBy =
     drafted || e.intentBy === "ai" ? "ai" : suggested && intent === suggested ? (e.sourceType === "find" ? "find" : "paste") : "self";
   const focusChanged = focus !== (base.focus ?? "") || focusRange?.start !== base.focusRange?.start;
-  const newIntent = (focusChanged || intent !== (base.intent ?? "")) && { intent: intent.trim() || null, intentBy };
-  // Changing the focus clears the saved cue on the server. A nonempty cue
-  // explicitly kept for the new target must travel even if its words match.
-  const intentChanged = intent !== (base.intent ?? suggested) || (focusChanged && !!intent.trim());
+  const intentChanged = intent.trim() !== (base.intent ?? "");
+
   // Only what was changed is sent: an absent field is left alone, null clears it.
-  const change = {
+  const change: ExpressionPatch = {
     ...(note !== (base.note ?? "") && { note: note.trim() || null }),
     ...(focusChanged && { focus: focus || null, focusRange }),
     ...(at !== localMinute(base.occurredAt ?? base.createdAt) && !Number.isNaN(Date.parse(at)) && { occurredAt: Date.parse(at) }),
     ...(intentChanged && { intent: intent.trim() || null, intentBy }),
   };
   const unsaved = Object.keys(change).length > 0;
+
   function loadFields(saved: ExpressionDetail) {
     setBase(saved);
     setFocusRange(saved.focusRange ?? null);
@@ -194,28 +173,27 @@ function Detail({ e, glossing, draft, focusCue, unsavedRef, passageDirty, reload
     setNote(saved.note ?? "");
     setAt(localMinute(saved.occurredAt ?? saved.createdAt));
   }
+
   // An idle reader follows an edit from another tab. An editor keeps both
   // their draft and its revision so a conflicting save can still be rejected.
   if (e.updatedAt > base.updatedAt && !unsaved && !editing && !cueEditing && !writing) {
     loadFields(e);
-    setIntent(e.intent ?? suggested);
+    setIntent(e.intent ?? "");
     setCustomFocus(false);
     setDrafted(false);
   }
+
   useEffect(() => {
     unsavedRef.current = unsaved;
     return () => void (unsavedRef.current = false);
   }, [unsavedRef, unsaved]);
-  // A change of layer takes what was typed with it: across the mask this view
-  // is mounted afresh (see its key), and what was in its fields would be gone.
+
   const save = (more: ExpressionPatch = {}) => {
-    const body = { ...change, ...more, expectedUpdatedAt: base.updatedAt };
+    const body: ExpressionPatch = { ...change, ...more, expectedUpdatedAt: base.updatedAt };
     patch.mutate({ id: e.id, ...body }, {
-      // Show what was stored, which is not always what was typed (trimmed).
       onSuccess: (saved) => {
         loadFields(saved);
-        // Only when it was sent: a suggestion that was left alone stays in its field.
-        if (body.intent !== undefined || body.focus !== undefined) {
+        if (body.intent !== undefined) {
           setIntent(saved.intent ?? "");
           setDrafted(false);
         }
@@ -224,8 +202,15 @@ function Detail({ e, glossing, draft, focusCue, unsavedRef, passageDirty, reload
           if (!more.status) cueToggle.current?.focus({ preventScroll: true });
         }
       },
-      onError: (err) => toast.error(err instanceof ApiError && err.code === "INTENT_REQUIRED" ? t("先写一句提示句", "Write a cue first") : t(`没有改成：${errorMessage(err)}`, `Could not save changes: ${errorMessage(err)}`)),
+      onError: (err) => toast.error(t(`没有改成：${errorMessage(err)}`, `Could not save changes: ${errorMessage(err)}`)),
     });
+  };
+
+  const useSpanAsFocus = (range: PassageRange, spanText: string) => {
+    setCustomFocus(false);
+    setFocus(spanText);
+    setFocusRange(range);
+    save({ focus: spanText, focusRange: range });
   };
 
   const deleteEntry = () => {
@@ -246,31 +231,52 @@ function Detail({ e, glossing, draft, focusCue, unsavedRef, passageDirty, reload
     },
     onError: (err) => { if (err instanceof ApiError && err.status === 409) reload(); },
   });
-  const editNote = !e.masked && <Button size="sm" className="min-h-11" variant="ghost" disabled={writing} aria-pressed={editing} onClick={() => setEditing(!editing)}>
-    {editing ? t("预览笔记", "Preview notes") : visibleNote?.trim() ? t("编辑笔记", "Edit notes") : t("写笔记", "Add study note")}
+
+  const editNote = <Button size="sm" className="min-h-11" variant="ghost" disabled={writing} aria-pressed={editing} onClick={() => setEditing(!editing)}>
+    {editing ? t("预览笔记", "Preview notes") : note.trim() ? t("编辑笔记", "Edit notes") : t("写笔记", "Add study note")}
   </Button>;
-  const noteSection = full.text !== null && (visibleNote?.trim() || editing) && <section aria-label={excerptOnly ? t("原笔记摘录", "Original note excerpt") : t("学习笔记", "Study notes")}>
+
+  const noteSection = (note.trim() || editing) && <section className="expression-notes-section" aria-label={excerptOnly ? t("原笔记摘录", "Original note excerpt") : t("学习笔记", "Study notes")}>
     <div className="expression-section-heading">
-      <h4>{excerptOnly ? t("原笔记摘录", "Original note excerpt") : t("学习笔记", "Study notes")}</h4>
+      <h4 className="expression-eyebrow">{excerptOnly ? t("原笔记摘录", "Original note excerpt") : t("学习笔记", "Study notes")}</h4>
       {editNote}
     </div>
     {editing ? <label className="expression-editor block space-y-2 text-sm text-muted-foreground">
       {t("备注", "Note")}
       <textarea autoFocus disabled={writing} className={AREA_CLASS} rows={9} maxLength={EXPRESSION_LIMITS.note} value={note} onChange={(ev) => setNote(ev.target.value)} />
-    </label> : visibleNote?.trim() && <ExpressionNotes text={visibleNote} />}
+    </label> : note.trim() && <ExpressionNotes text={note} />}
   </section>;
 
   const customSelected = customFocus || (!!focus && !selected);
-  const showAnswer = () => reveal.mutate({ id: e.id, cue: "masked" }, {
-    onSuccess: (answer) => { setCueEditing(false); setRevealed(answer); },
-    onError: (err) => toast.error(t(`没有看成：${errorMessage(err)}`, `Could not reveal the answer: ${errorMessage(err)}`)),
-  });
-  const emptyCue = e.status === "seen"
-    ? t("放进想用之前，先写一句提示句。", "Write a cue before moving this to To use.")
-    : t("还没有提示句。", "No recall cue yet.");
+  const dueText = e.graduated
+    ? t("已掌握", "Mastered")
+    : e.due
+      ? t("今天待练", "Due today")
+      : e.dueAt
+        ? t(`${shortDay(e.dueAt)} 待练`, `Due ${shortDay(e.dueAt)}`)
+        : null;
+
+  const statusBadge = e.status === "active" ? (
+    <span className="expression-status-group">
+      <span className="expression-pill">{t(`第 ${e.level}/4 阶`, `Level ${e.level}/4`)}</span>
+      {dueText && (
+        <span className={`expression-pill ${e.graduated ? "is-mastered" : e.due ? "is-due" : ""}`}>
+          {dueText}
+        </span>
+      )}
+    </span>
+  ) : e.status === "retired" ? (
+    <span className="expression-pill">{t("已收起", "Archived")}</span>
+  ) : null;
+
+  const displayCue = intent.trim() || e.aiIntent || suggested;
+  const fallbackSource = !intent.trim()
+    ? (e.aiIntent ? t("AI 生成的提示（可随时改写）", "AI-generated cue (edit anytime)") : suggested ? t("取自上文的提示", "Suggested cue from context") : null)
+    : null;
+
   const cue = <div className="expression-cue">
     {cueEditing ? <div className="expression-cue-fields">
-      {!e.masked && practiceOptions.length > 0 && <label>
+      {practiceOptions.length > 0 && <label>
         {t("练习焦点", "Practice focus")}
         <select className="passage-select" disabled={writing || annotate.isPending} value={customSelected ? "custom" : selected ? optionKey(selected) : ""} onChange={(ev) => {
           const key = ev.target.value;
@@ -284,35 +290,53 @@ function Detail({ e, glossing, draft, focusCue, unsavedRef, passageDirty, reload
           <option value="custom">{t("自填焦点", "Custom focus")}</option>
         </select>
       </label>}
-      {!e.masked && (!practiceOptions.length || customSelected) && <label>
+      {(!practiceOptions.length || customSelected) && <label>
         {practiceOptions.length ? t("自填焦点", "Custom focus") : t("练习焦点", "Practice focus")}
         <Input disabled={writing || annotate.isPending} placeholder={t("留空练整句，或填入原文中的词或短语", "Leave blank for the whole sentence, or enter a word or phrase from it")} maxLength={EXPRESSION_LIMITS.focus} value={focus} onChange={(ev) => changeFocus(ev.target.value)} />
       </label>}
       <label>
-        {t("提示句：想说什么的时候该想起它，用你自己的话", "Cue: describe when you would use it, in your own words")}
-        <Input autoFocus disabled={writing || annotate.isPending} maxLength={EXPRESSION_LIMITS.intent} value={intent} onChange={(ev) => setIntent(ev.target.value)} />
+        {t("提示句：想说什么的时候该想起它（可留空，练习时默认用 AI 提示）", "Cue: when to recall this expression (optional; defaults to AI cue)")}
+        <Input autoFocus disabled={writing || annotate.isPending} placeholder={e.aiIntent ?? suggested ?? ""} maxLength={EXPRESSION_LIMITS.intent} value={intent} onChange={(ev) => setIntent(ev.target.value)} />
       </label>
-      {/* An AI draft is offered only when enabled, and only for the saved target. */}
-      {draft && !e.masked && <Button className="min-h-11 justify-self-start" size="sm" variant="outline" disabled={annotate.isPending || glossing || writing || focusChanged} onClick={drawUp}>{t("帮我起草", "Draft a cue")}</Button>}
-    </div> : <>
-      {!base.intent && suggested && intent === suggested && <p className="text-sm text-muted-foreground">{t("取自上文的提示", "Suggested cue from context")}</p>}
-      {intent.trim() && <p className="expression-cue-text">{intent}</p>}
-      {full.text !== null && <dl className="expression-practice-focus"><dt>{t("练习焦点", "Practice focus")}</dt><dd>{visibleFocus || t("整句", "Whole sentence")}</dd></dl>}
-    </>}
-    {!intent.trim() && <p className="text-sm text-muted-foreground">{emptyCue}</p>}
-    <div className="expression-cue-actions">
-      {full.text === null && <Button className="min-h-11" disabled={reveal.isPending || busy} onClick={showAnswer}>{t("看答案", "Show answer")}</Button>}
-      {e.status === "seen" && <Button className="min-h-11" disabled={writing || !intent.trim()} onClick={() => save({ ...newIntent, status: "active" })}>{t("放进想用", "Move to To use")}</Button>}
-      <Button ref={cueToggle} size="sm" className="expression-edit-cue" variant="link" disabled={writing} aria-expanded={cueEditing} onClick={() => setCueEditing(!cueEditing)}>
-        {cueEditing ? t("预览提示", "Preview cue") : e.masked ? t("编辑提示句", "Edit cue") : t("编辑提示与焦点", "Edit cue and focus")}
+      <Button className="min-h-11 justify-self-start" size="sm" variant="outline" disabled={annotate.isPending || glossing || writing} onClick={drawUp}>
+        {annotate.isPending && <Loader2 className="animate-spin" />}
+        {t("帮我起草", "Draft a cue")}
       </Button>
-      {e.status === "active" && <Button size="sm" className="min-h-11" variant="ghost" disabled={writing} onClick={() => save({ status: "seen" })}>{t("退回见过", "Move back to Seen")}</Button>}
+    </div> : <>
+      {fallbackSource && <p className="text-xs text-muted-foreground">{fallbackSource}</p>}
+      {displayCue ? (
+        <p className="expression-cue-text">{displayCue}</p>
+      ) : (
+        <p className="text-sm text-muted-foreground">{t("还没有提示句，可以直接加入练习，之后随时补写。", "No cue yet. You can start practicing now and add a cue anytime.")}</p>
+      )}
+      <dl className="expression-practice-focus"><dt>{t("练习焦点", "Practice focus")}</dt><dd>{focus || t("整句", "Whole sentence")}</dd></dl>
+    </>}
+    <div className="expression-cue-actions">
+      {e.status === "seen" && (
+        <Button className="min-h-11" disabled={writing} onClick={() => save({ status: "active" })}>
+          {t("加入练习", "Add to practice")}
+        </Button>
+      )}
+      {e.status === "active" && e.due && !e.graduated && (
+        <Button size="sm" className="min-h-11" variant="outline" disabled={writing} onClick={() => save({ snoozedUntil: Date.now() + DAY_MS })}>
+          {t("明天再练", "Snooze to tomorrow")}
+        </Button>
+      )}
+      <Button ref={cueToggle} size="sm" className="min-h-11" variant="ghost" disabled={writing} aria-expanded={cueEditing} onClick={() => setCueEditing(!cueEditing)}>
+        {cueEditing ? t("预览提示", "Preview cue") : t("编辑提示与焦点", "Edit cue and focus")}
+      </Button>
+      {e.status === "active" && (
+        <Button size="sm" className="min-h-11 text-muted-foreground" variant="ghost" disabled={writing} onClick={() => save({ status: "seen" })}>
+          {t("移出练习", "Remove from practice")}
+        </Button>
+      )}
     </div>
   </div>;
 
-  const hasAnswer = full.text !== null;
+  const sourceLine = [sourceLabel(e.sourceType), e.sourceTitle, day(when)].filter(Boolean).join(" · ");
+
   return <>
-    <DetailToolbar>
+    <DetailToolbar status={statusBadge}>
       {(editing || cueEditing || unsaved) && <Button size="sm" className="min-h-11" disabled={writing || !unsaved} onClick={() => save()}>{t("保存", "Save changes")}</Button>}
       <DropdownMenu.Root modal={false}>
         <DropdownMenu.Trigger asChild>
@@ -322,43 +346,41 @@ function Detail({ e, glossing, draft, focusCue, unsavedRef, passageDirty, reload
           <DropdownMenu.Item disabled={writing} onSelect={() => save({ status: e.status === "retired" ? "seen" : "retired" })}>
             {e.status === "retired" ? t("恢复", "Restore") : t("收起", "Archive")}
           </DropdownMenu.Item>
-          <DropdownMenu.Item className="text-destructive" disabled={writing || annotate.isPending || reveal.isPending} onSelect={deleteEntry}>
+          <DropdownMenu.Item className="text-destructive" disabled={writing || annotate.isPending} onSelect={deleteEntry}>
             {t("永久删除", "Delete permanently")}
           </DropdownMenu.Item>
         </DropdownMenu.Content>
       </DropdownMenu.Root>
     </DetailToolbar>
     <article className="expression-reading">
-      {full.text !== null ? <section ref={answerStart} tabIndex={-1} aria-label={t("原句", "Original sentence")}>
-        <PassageReader text={full.text} notes={passageNotes} preferred={selected} busy={busy || annotate.isPending} save={e.masked ? undefined : savePassage}
-          onEditing={setPassageEditing} dirtyRef={passageDirty} noteAction={!visibleNote?.trim() && !editing && editNote}>
-          <Marked text={full.text} mark={visibleFocus} start={visibleRange?.start} />
+      <section className="expression-hero" aria-label={t("原句", "Original sentence")}>
+        <p className="expression-origin-line">{sourceLine}</p>
+        <PassageReader text={e.text} notes={passageNotes} preferred={selected} busy={busy || annotate.isPending} save={savePassage}
+          onEditing={setPassageEditing} dirtyRef={passageDirty} onUseAsFocus={useSpanAsFocus} noteAction={!note.trim() && !editing && editNote}>
+          <Marked text={e.text} mark={focus || null} start={focusRange?.start} />
         </PassageReader>
-        {scene?.textBefore && <details className="reading-help">
+        {scene?.textBefore && <details className="reading-help expression-context-toggle">
           <summary>{t("查看上文", "Show context")}</summary>
           <p className="expression-context">{scene.textBefore}</p>
         </details>}
-      </section> : <section className="expression-recall-first">
-        <h3>{t("先回想这条表达", "Recall this expression")}</h3>
-        {cue}
-      </section>}
+      </section>
       {!excerptOnly && noteSection}
-      {hasAnswer && <details className="reading-details expression-annotation" open>
-        <summary><span>{t("补注", "Annotation")}<small>{t(" · AI 写的", " · Written by AI")}</small></span></summary>
-        {full.gloss?.trim() ? <div className="expression-gloss">{full.gloss.split(/\r?\n/).filter((line) => line.trim()).map((line, i) => <p key={i}>{line}</p>)}</div>
-          : glossing || annotate.isPending ? <p role="status">{t("补注中…", "Annotating…")}</p>
-          : e.masked && e.annotated ? <div className="flex flex-wrap items-center gap-2">
-              <p role="status" className="text-sm text-muted-foreground">{t("补注已生成。", "Your annotation is ready.")}</p>
-              <Button size="sm" className="min-h-11" variant="outline" disabled={reveal.isPending || busy} onClick={showAnswer}>{t("看含补注的答案", "Show answer with annotation")}</Button>
-            </div>
+      <section className="expression-panel expression-annotation" aria-label={t("补注", "Annotation")}>
+        <header className="expression-panel-header">
+          <h4 className="expression-eyebrow">{t("补注", "Annotation")}<small>{t(" · AI 写的", " · Written by AI")}</small></h4>
+        </header>
+        {e.gloss?.trim() ? <div className="expression-gloss">{e.gloss.split(/\r?\n/).filter((line) => line.trim()).map((line, i) => <p key={i}>{line}</p>)}</div>
+          : glossing || annotate.isPending ? <p role="status" className="text-sm text-muted-foreground">{t("补注中…", "Annotating…")}</p>
           : <Button size="sm" className="min-h-11" variant="outline" disabled={writing || focusChanged} onClick={() => annotate.mutate(e.id, {
             onError: (err) => toast.error(t(`补注没有成功：${errorMessage(err)}`, `Annotation failed: ${errorMessage(err)}`)),
           })}>{t("生成补注", "Generate annotation")}</Button>}
-      </details>}
-      {hasAnswer && <details className="reading-details expression-practice" open>
-        <summary>{t("回想与练习", "Recall and practice")}</summary>
+      </section>
+      <section className="expression-panel expression-practice" aria-label={t("回想与练习", "Recall and practice")}>
+        <header className="expression-panel-header">
+          <h4 className="expression-eyebrow">{t("回想与练习", "Recall and practice")}</h4>
+        </header>
         {cue}
-      </details>}
+      </section>
       <div className="expression-meta">
         <details className="reading-details">
           <summary><span>{excerptOnly ? t("出处与原笔记", "Source and original note") : t("出处与时间", "Source and time")}</span><span className="expression-source-preview">{e.sourceTitle || sourceLabel(e.sourceType)}</span></summary>
@@ -373,10 +395,10 @@ function Detail({ e, glossing, draft, focusCue, unsavedRef, passageDirty, reload
           </div>
         </details>
         <details className="reading-details">
-          <summary>{t("学习记录", "Learning history")}</summary>
-          {e.legacyHistory && <p>{t("旧记录缺少完整的分层时间，早期成绩是估算值。", "Early progress is estimated from incomplete historical dates.")}</p>}
-          <ol className="space-y-2 pt-3 text-sm text-muted-foreground">
-            {full.timeline.map((row) => <TimelineRow key={row.id} row={row} own={full.text} first={row === scene} />)}
+          <summary><span>{t("学习记录", "Learning history")}</span><span className="expression-source-preview">{t(`${e.timeline.length} 条`, `${e.timeline.length}`)}</span></summary>
+          {e.legacyHistory && <p className="pb-2 text-xs text-muted-foreground">{t("旧记录缺少完整的分层时间，早期成绩是估算值。", "Early progress is estimated from incomplete historical dates.")}</p>}
+          <ol className="expression-timeline">
+            {e.timeline.map((row) => <TimelineRow key={row.id} row={row} own={e.text} first={row === scene} />)}
           </ol>
         </details>
       </div>
@@ -397,7 +419,7 @@ function DraftGuard({ dirty, confirmDiscard }: { dirty: () => boolean; confirmDi
   return null;
 }
 
-export function ExpressionDetailDialog(props: { id: number | null; glossing: boolean; draft: boolean; focusCue?: boolean; onClose: () => void; onCloseAutoFocus?: ComponentProps<typeof DialogContent>["onCloseAutoFocus"] }) {
+export function ExpressionDetailDialog(props: { id: number | null; glossing: boolean; focusCue?: boolean; onClose: () => void; onCloseAutoFocus?: ComponentProps<typeof DialogContent>["onCloseAutoFocus"] }) {
   const { t } = useI18n();
   const { data, error, refetch } = useExpression(props.id);
   // A click beside the dialog closes it, but not at the cost of what was being typed in it.
@@ -413,8 +435,7 @@ export function ExpressionDetailDialog(props: { id: number | null; glossing: boo
       <DialogContent className="expression-dialog" showCloseButton={false} aria-describedby={undefined} onCloseAutoFocus={props.onCloseAutoFocus} onInteractOutside={(ev) => (unsavedRef.current || passageDirty.current) && ev.preventDefault()}>
         {!data && <DetailToolbar />}
         {data ? (
-          // Keyed by the layer's side of the mask as well: what was typed into, or revealed for, one side says nothing of the other.
-          <Detail key={`${data.id}:${data.masked}`} e={data} glossing={props.glossing} draft={props.draft} focusCue={!!props.focusCue}
+          <Detail key={data.id} e={data} glossing={props.glossing} focusCue={!!props.focusCue}
             unsavedRef={unsavedRef} passageDirty={passageDirty} reload={() => void refetch()} onDeleted={props.onClose} />
         ) : error ? (
           <p className="px-5 py-8 text-sm text-destructive md:px-9">{t("读取失败：", "Could not load: ")}{errorMessage(error)}</p>

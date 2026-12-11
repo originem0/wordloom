@@ -44,7 +44,6 @@ function SavedSentences({ word, pos }: WordProps) {
       <p className="own-note">{saved.length ? t("还没有可显示的相关原句。", "No matching sentences to show yet.") : t("还没有收下任何表达。", "No expressions saved yet.")}</p>
       <Link className="reveal-btn" to={`/#focus=${encodeURIComponent(word)}`}>{t("收一条原句", "Save a sentence")}</Link>
     </>}
-    {saved.some((entry) => entry.masked) && <p className="own-note">{t("练习中隐藏的原文不在这里显示。", "Text hidden for practice stays hidden here.")}</p>}
     {sentences.length > BATCH && (
       <button type="button" className="reveal-btn" disabled={visible >= sentences.length} onClick={() => setVisible((count) => count + BATCH)}>
         {visible < sentences.length ? t(`再看 ${Math.min(BATCH, sentences.length - visible)} 条`, `Show ${Math.min(BATCH, sentences.length - visible)} more`) : t("已显示全部", "All shown")}
@@ -60,7 +59,7 @@ export function OwnSentencesSection({ word, pos }: WordProps) {
   return (
     <details className="tests-toggle own-sentences-section" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary className="tests-summary">
-        <span className="chevron" aria-hidden="true">&#9654;</span> {t("我收过的原句", "My saved sentences")}
+        <span className="tests-title">{t("我收过的原句", "My saved sentences")}</span>
       </summary>
       {/* Mount the query only after opening, rather than fetching the library
           for every card the reader opens. Collapsing it drops the excerpts. */}

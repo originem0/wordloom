@@ -1,28 +1,43 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
-import { encounters, evaluationWindow, expressions, learningDays } from "../db/schema.js";
+import { encounters, expressions } from "../db/schema.js";
 import { failureReason } from "./ai-shared.js";
-import { judge } from "./expressions-ai.js";
+import { judge, judgePractice } from "./expressions-ai.js";
 import { phrasePattern } from "./expressions-talk.js";
-import { attemptFeedback, hasPassed, loadEntry, loadLibrary, testableAt, type EncounterRow, type Entry } from "./expressions-view.js";
+import {
+  attemptFeedback,
+  didRowPromote,
+  loadEntry,
+  loadLibrary,
+  testableAt,
+  type EncounterRow,
+  type Entry,
+} from "./expressions-view.js";
 import type {
-  AttemptFeedback, AttemptRequest, AttemptResponse, Outcome, SceneResponse, StatsResponse, TryItem,
+  AttemptFeedback,
+  AttemptRequest,
+  AttemptResponse,
+  Outcome,
+  PracticeItemResult,
+  PracticeRequest,
+  PracticeResponse,
+  SceneResponse,
+  StatsResponse,
+  TryItem,
 } from "../../shared/expressions.js";
 
-// 试一条: what it asks, what becomes of an answer, and what it counts. The
-// sentence is stored before it is judged, and the judgement, whenever it
-// comes and whoever has the last word on it, is kept on that same row.
+// Practice & micro-output (v4): what is due, how single attempts and
+// multi-expression micro-output paragraphs are recorded and judged, and how
+// library stats are summarized.
 
-const DAY = 86_400_000;
 const BLANK = "____";
 
-/** The second hint: where the entry was first met, with the focus blanked
+/** Optional context hint: where the entry was first met, with the focus blanked
  *  out. Null when there is no focus, when that sentence does not have it, or
  *  when nothing but the blank would be left. */
 export function sceneOf(e: Entry): SceneResponse | null {
   const met = e.timeline.find((r) => r.kind === "met");
   if (!met || !e.row.focus?.trim()) return null;
-  // Every occurrence, however cased or spaced: one left standing is the answer.
   const focus = new RegExp(phrasePattern(e.row.focus), "giu");
   const scene = met.text.replace(focus, BLANK);
   const before = met.textBefore?.replace(focus, BLANK) ?? null;
@@ -30,14 +45,27 @@ export function sceneOf(e: Entry): SceneResponse | null {
   return { scene, before };
 }
 
-/** Up to three entries that are due, the longest overdue first. */
+/** Up to three active, non-graduated entries that are due, longest overdue first. */
 export function tryItems(library: Entry[], now: number, exclude: Set<number>): TryItem[] {
   const due = testableAt(library, now).filter((e) => !exclude.has(e.row.id));
   return due.slice(0, 3).map((e) => {
     const intent = e.row.intent ?? "";
-    // A stored scene is the harder question and is asked first, once.
-    const scene = e.row.nextScene || null;
-    return { id: e.row.id, ...(e.row.targetVersion && { targetVersion: e.row.targetVersion }), prompt: scene ?? intent, cue: scene ? "none" : "need", intent, hasScene: sceneOf(e) != null };
+    const prompt = e.row.intent || e.row.aiIntent || e.row.nextScene || e.row.text;
+    const cue: TryItem["cue"] = e.row.intent || e.row.aiIntent ? "need" : "none";
+    return {
+      id: e.row.id,
+      ...(e.row.targetVersion && { targetVersion: e.row.targetVersion }),
+      prompt,
+      cue,
+      intent,
+      aiIntent: e.row.aiIntent,
+      text: e.row.text,
+      focus: e.row.focus,
+      gloss: e.row.gloss,
+      level: e.folded.level,
+      dueAt: Number.isFinite(e.folded.dueAt) ? e.folded.dueAt : null,
+      hasScene: sceneOf(e) != null,
+    };
   });
 }
 
@@ -48,7 +76,11 @@ export interface Attempt {
 
 /** An attempt row and the entry it answers, as stored now. */
 export async function loadAttempt(encounterId: number): Promise<Attempt | null> {
-  const row = await db.select().from(encounters).where(and(eq(encounters.id, encounterId), eq(encounters.kind, "attempt"))).get();
+  const row = await db
+    .select()
+    .from(encounters)
+    .where(and(eq(encounters.id, encounterId), eq(encounters.kind, "attempt")))
+    .get();
   if (!row?.expressionId) return null;
   const entry = await loadEntry(row.expressionId);
   return entry ? { entry, row } : null;
@@ -60,47 +92,46 @@ function attemptTarget({ entry, row }: Attempt) {
   return { ...entry.row, focus: previous?.focus ?? null, gloss: null, intent: null };
 }
 
-/** Stores the sentence, not yet judged, and returns its row. */
-export function recordAttempt(expressionId: number, { text, cue, prompt }: AttemptRequest, talkTurnId?: number, version?: number): Promise<EncounterRow | null> {
+/** Stores a single practice attempt (not yet judged) and returns its row. */
+export function recordAttempt(
+  expressionId: number,
+  { text, cue, prompt }: AttemptRequest,
+  version?: number,
+): Promise<EncounterRow | null> {
   return db.transaction(async (tx) => {
-    // One conversation turn answers at most one review. Keep its link in the
-    // source columns: judging and overturning deliberately replace feedback.
-    const sourceLocator = talkTurnId == null ? null : `talk:${talkTurnId}`;
-    if (sourceLocator) {
-      const existing = await tx.select().from(encounters).where(and(
-        eq(encounters.kind, "attempt"), eq(encounters.sourceType, "chat"), eq(encounters.sourceLocator, sourceLocator),
-      )).get();
-      if (existing) return existing;
-    }
     const current = await tx.select().from(expressions).where(eq(expressions.id, expressionId)).get();
     if (!current || current.status !== "active" || (version != null && current.targetVersion !== version)) return null;
-    if (talkTurnId == null && cue === "none" && prompt !== current.nextScene) return null;
     const now = Date.now();
-    await recordDay(tx, now, "attempt");
     const feedback: AttemptFeedback = { prompt, status: "pending", activeSince: current.activeSince };
     const [row] = await tx
       .insert(encounters)
-      .values({ expressionId, kind: "attempt", text, cue, targetVersion: current.targetVersion, feedback: JSON.stringify(feedback), createdAt: now,
-        ...(sourceLocator ? { sourceType: "chat", sourceLocator } : {}),
+      .values({
+        expressionId,
+        kind: "attempt",
+        text,
+        cue,
+        targetVersion: current.targetVersion,
+        feedback: JSON.stringify(feedback),
+        createdAt: now,
       })
       .returning();
-    // A stored scene is asked once, whatever else was on screen with it.
-    await tx
-      .update(expressions)
-      .set({ nextScene: null })
-      .where(and(eq(expressions.id, expressionId), eq(expressions.nextScene, prompt)));
+    if (current.nextScene && current.nextScene === prompt) {
+      await tx
+        .update(expressions)
+        .set({ nextScene: null })
+        .where(and(eq(expressions.id, expressionId), eq(expressions.nextScene, prompt)));
+    }
     return row;
   });
 }
 
 /** Asks for the judgement of a row that has none and fills that row in. A
- *  model failure is noted on the row, not thrown: the sentence is saved, it
- *  counts for nothing, and the same call can be made again. */
+ *  model failure is noted on the row, not thrown: the sentence is saved and
+ *  the same call can be retried. */
 export async function judgeAttempt({ entry, row }: Attempt, signal?: AbortSignal): Promise<void> {
   const savedFeedback = attemptFeedback(row);
   const prompt = savedFeedback?.prompt ?? "";
   const basis = { prompt, activeSince: savedFeedback?.activeSince };
-  // Only while there is no outcome: of two judgements, the first to land stands.
   const fill = (outcome: Outcome | null, feedback: AttemptFeedback) =>
     db
       .update(encounters)
@@ -118,9 +149,14 @@ export async function judgeAttempt({ entry, row }: Attempt, signal?: AbortSignal
   }
   const { nextScene, ...verdict } = out;
   const judgedAt = Date.now();
-  const outcome = out.used ? "pass" : "fail";
-  const [first] = await fill(outcome, { ...basis, status: "done", ...verdict, judgedAt, judgments: [{ at: judgedAt, outcome }], shownAt: row.cue !== "none" || out.used ? [judgedAt] : [] });
-  // The scene for next time; one that is already waiting stays.
+  const outcome: Outcome = out.used ? "pass" : "fail";
+  const [first] = await fill(outcome, {
+    ...basis,
+    status: "done",
+    ...verdict,
+    judgedAt,
+    judgments: [{ at: judgedAt, outcome }],
+  });
   if (first && nextScene) {
     await db
       .update(expressions)
@@ -132,68 +168,176 @@ export async function judgeAttempt({ entry, row }: Attempt, signal?: AbortSignal
 /** The user's word against the model's, on a row that has an outcome. */
 export async function overturn(row: EncounterRow, outcome: Outcome): Promise<void> {
   await db.transaction(async (tx) => {
-    // Compare and append to the latest history while holding the write lock.
     const current = await tx.select().from(encounters).where(eq(encounters.id, row.id)).get();
     if (!current || current.outcome == null) return;
     if (current.outcome === outcome) return;
     const was: AttemptFeedback = attemptFeedback(current) ?? { prompt: "", status: "done" };
-    // What the model said is written the first time only, so a second change of
-    // mind lands back on it and the row no longer counts as overturned.
     const modelOutcome = was.modelOutcome ?? (current.outcome as Outcome);
     const at = Date.now();
     const first = was.judgedAt ?? current.createdAt;
-    const shown = was.shownAt ?? (current.cue !== "none" || modelOutcome === "pass" ? [first] : []);
-    const feedback: AttemptFeedback = { ...was, modelOutcome, overturned: outcome !== modelOutcome, judgedAt: first,
-      judgments: [...(was.judgments ?? [{ at: first, outcome: modelOutcome }]), { at, outcome }], shownAt: [...shown, at] };
-    await tx.update(encounters).set({ outcome, feedback: JSON.stringify(feedback) }).where(eq(encounters.id, current.id));
+    const feedback: AttemptFeedback = {
+      ...was,
+      modelOutcome,
+      overturned: outcome !== modelOutcome,
+      judgedAt: first,
+      judgments: [...(was.judgments ?? [{ at: first, outcome: modelOutcome }]), { at, outcome }],
+    };
+    await tx
+      .update(encounters)
+      .set({ outcome, feedback: JSON.stringify(feedback) })
+      .where(eq(encounters.id, current.id));
   });
 }
 
-/** What the three attempt routes answer with. */
+function nextDueOf(entry: Entry): number | null {
+  return entry.row.status === "active" && !entry.folded.graduated && Number.isFinite(entry.folded.dueAt)
+    ? entry.folded.dueAt
+    : null;
+}
+
+/** Response shape for single-attempt routes. Always returns the full answer
+ *  and honest comparison so the learner can compare directly. */
 export function attemptResponse({ entry, row }: Attempt): AttemptResponse {
   const feedback = attemptFeedback(row);
   const target = attemptTarget({ entry, row });
   const outcome = row.outcome as Outcome | null;
-  // The English stays back while there is no judgement, and after the one
-  // miss that shows nothing: only the fresh scene had been seen, and the user
-  // has never disputed the result. The fold reads such a row the same way.
-  const withheld = outcome == null || (row.cue === "none" && outcome === "fail" && feedback?.modelOutcome == null);
+  const counted = outcome === "pass" && row.cue !== "revealed" && didRowPromote(entry, row.id);
   return {
     encounterId: row.id,
     status: outcome == null ? "failed" : "done",
     verdict: outcome == null ? null : feedback?.used ? "used" : feedback?.conveyed ? "conveyed" : "missed",
     outcome,
     overturned: feedback?.overturned ?? false,
-    rewrites: withheld ? [] : (feedback?.rewrites ?? []),
-    answer: withheld ? null : { text: target.text, focus: target.focus, gloss: target.gloss },
-    intent: withheld && outcome != null ? target.intent : null,
+    comparison: feedback?.comparison ?? null,
+    rewrites: feedback?.rewrites ?? [],
+    answer: { text: target.text, focus: target.focus, gloss: target.gloss },
+    intent: target.intent,
+    counted,
+    nextDueAt: nextDueOf(entry),
   };
 }
 
-// Days are told apart in UTC+8, wherever the server runs.
-const UTC8 = 8 * 3_600_000;
-const JUDGE_AFTER = 28 * DAY;
+export type PracticeResult =
+  | PracticeResponse
+  | { error: "NOT_FOUND" | "NOT_ACTIVE" | "PRACTICE_FAILED" };
 
-type DayWriter = Pick<typeof db, "insert" | "select">;
+/** Micro-output: evaluates a 2–4 sentence paragraph against 1–3 active
+ *  expressions in one LLM call and records one attempt encounter per target. */
+export async function practiceParagraph(
+  req: PracticeRequest,
+  signal?: AbortSignal,
+): Promise<PracticeResult> {
+  const ids = [...new Set(req.expressionIds)];
+  const entries: Entry[] = [];
+  for (const id of ids) {
+    const entry = await loadEntry(id);
+    if (!entry) return { error: "NOT_FOUND" };
+    if (entry.row.status !== "active") return { error: "NOT_ACTIVE" };
+    entries.push(entry);
+  }
 
-// Record the two daily flags at the time of the action. Later edits, deletes
-// and overdue judgements cannot rewrite the four-week evaluation.
-export async function recordDay(tx: DayWriter, at: number, kind: "met" | "looked_up" | "attempt") {
-  await tx.insert(evaluationWindow).values({ id: 1, startedAt: at }).onConflictDoNothing();
-  const window = await tx.select().from(evaluationWindow).where(eq(evaluationWindow.id, 1)).get();
-  if (!window || at < window.startedAt || at >= window.startedAt + JUDGE_AFTER) return;
-  const day = Math.floor((at + UTC8) / DAY);
-  const previous = await tx.select().from(learningDays).where(eq(learningDays.day, day)).get();
-  const attempted = Number(kind === "attempt") || previous?.attempted || 0;
-  const testable = previous?.testable || Number(testableAt(await loadLibrary(tx, true), at).length > 0);
-  await tx.insert(learningDays).values({ day, attempted, testable }).onConflictDoUpdate({ target: learningDays.day, set: { attempted, testable } });
+  let out;
+  try {
+    out = await judgePractice(
+      {
+        text: req.text,
+        prompt: req.prompt,
+        targets: entries.map((e) => ({
+          id: e.row.id,
+          target: e.row.focus ?? e.row.text,
+          original: e.row.text,
+          intent: e.row.intent ?? e.row.aiIntent ?? "",
+        })),
+      },
+      { signal },
+    );
+  } catch (err) {
+    console.warn(`[expressions] practice failed: ${failureReason(err)}`);
+    return { error: "PRACTICE_FAILED" };
+  }
+
+  const revealedSet = new Set(req.revealedIds ?? []);
+  const byId = new Map(out.items.map((item) => [item.expressionId, item]));
+  const now = Date.now();
+  const promptText = req.prompt?.trim() || "micro-output";
+
+  const inserted = await db.transaction(async (tx) => {
+    const saved: { entry: Entry; row: EncounterRow; used: boolean; natural: boolean; comparison: string; outcome: Outcome }[] = [];
+    for (const entry of entries) {
+      const item = byId.get(entry.row.id) ?? { used: false, natural: false, comparison: "" };
+      const outcome: Outcome = item.used && item.natural ? "pass" : "fail";
+      const cue = revealedSet.has(entry.row.id) ? "revealed" : "need";
+      const feedback: AttemptFeedback = {
+        prompt: promptText,
+        status: "done",
+        used: item.used,
+        conveyed: item.natural,
+        comparison: item.comparison || null,
+        rewrites: out.rewrites,
+        activeSince: entry.row.activeSince,
+        judgedAt: now,
+        judgments: [{ at: now, outcome }],
+      };
+      const [row] = await tx
+        .insert(encounters)
+        .values({
+          expressionId: entry.row.id,
+          kind: "attempt",
+          text: req.text,
+          cue,
+          outcome,
+          targetVersion: entry.row.targetVersion,
+          feedback: JSON.stringify(feedback),
+          createdAt: now,
+        })
+        .returning();
+      saved.push({ entry, row, used: item.used, natural: item.natural, comparison: item.comparison, outcome });
+    }
+    return saved;
+  });
+
+  const items: PracticeItemResult[] = [];
+  for (const s of inserted) {
+    const reloaded = (await loadEntry(s.entry.row.id)) ?? s.entry;
+    const counted = s.outcome === "pass" && s.row.cue !== "revealed" && didRowPromote(reloaded, s.row.id);
+    items.push({
+      expressionId: s.entry.row.id,
+      target: s.entry.row.focus ?? s.entry.row.text,
+      text: s.entry.row.text,
+      focus: s.entry.row.focus,
+      used: s.used,
+      natural: s.natural,
+      comparison: s.comparison,
+      encounterId: s.row.id,
+      outcome: s.outcome,
+      counted,
+      nextDueAt: nextDueOf(reloaded),
+    });
+  }
+
+  return {
+    overallFeedback: out.overallFeedback,
+    rewrites: out.rewrites,
+    items,
+  };
 }
 
 export async function stats(): Promise<StatsResponse> {
-  const produced = (await loadLibrary(db, false, hasPassed)).filter((e) => e.folded.promotions > 0).length;
-  const window = await db.select().from(evaluationWindow).where(eq(evaluationWindow.id, 1)).get();
-  const days = await db.select().from(learningDays).all();
-  const since = window?.startedAt ?? null;
-  return { produced, since, judgeAt: since == null ? null : since + JUDGE_AFTER, testableDays: days.filter((d) => d.testable).length,
-    attemptDays: days.filter((d) => d.testable && d.attempted).length };
+  const library = await loadLibrary();
+  const now = Date.now();
+  let active = 0;
+  let due = 0;
+  let produced = 0;
+  let graduated = 0;
+  let usedInTalk = 0;
+  for (const e of library) {
+    if (e.row.status === "active") {
+      active += 1;
+      if (!e.folded.graduated && e.folded.dueAt <= now) due += 1;
+    }
+    if (e.folded.promotions > 0 || e.folded.usedInTalk > 0) produced += 1;
+    if (e.folded.graduated) graduated += 1;
+    if (e.folded.usedInTalk > 0) usedInTalk += 1;
+  }
+  return { active, due, produced, graduated, usedInTalk };
 }

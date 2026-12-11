@@ -1,7 +1,8 @@
 import { aiCardsResponseSchema, aiDeepLayerSchema } from "../../shared/validation.js";
 import {
   Semaphore,
-  getProviderCredentials,
+  formatFetchError,
+  getRelayConfig,
   runWithModelFallback,
   runJsonCall,
   runTextCall,
@@ -9,6 +10,7 @@ import {
   type JsonCall,
   type StreamCall,
   type ParsedCard,
+  type RelaySlot,
 } from "./ai-shared.js";
 import { parseJsonLenient, normalizeCardsPayload, withCoreSchema } from "./ai-normalize.js";
 import {
@@ -25,12 +27,26 @@ import { readSSE } from "../../shared/sse.js";
 const openaiSemaphore = new Semaphore(3);      // cards, utility
 const openaiDeepSemaphore = new Semaphore(2);   // deep analysis only
 
+function slotModelKeys(slot: RelaySlot, route: string, kind: "primary" | "fallback"): string[] {
+  if (slot === "openai") {
+    return kind === "primary" ? [`${route}_openai_model`] : [`${route}_openai_fallback_model`];
+  }
+  return kind === "primary"
+    ? [`${route}_model`, "general_model"]
+    : [`${route}_fallback_model`, "general_fallback_model"];
+}
+
+function slotDirectModelKeys(slot: RelaySlot, route: string): string[] {
+  if (slot === "openai") return [`${route}_openai_model`, "cards_openai_model"];
+  return [`${route}_model`, "cards_model", "general_model"];
+}
+
 // ---------------------------------------------------------------------------
 // Core HTTP helper
 // ---------------------------------------------------------------------------
 
-async function getOpenaiConfig(): Promise<{ apiKey: string; chatUrl: string }> {
-  const { apiKey, baseUrl: address } = await getProviderCredentials("openai");
+async function getOpenaiConfig(slot: RelaySlot = "openai"): Promise<{ apiKey: string; chatUrl: string }> {
+  const { apiKey, baseUrl: address } = await getRelayConfig(slot);
   if (!apiKey)
     throw new Error("OpenAI-compatible API Key not configured. Set it in AI Providers.");
 
@@ -45,30 +61,44 @@ async function getOpenaiConfig(): Promise<{ apiKey: string; chatUrl: string }> {
   return { apiKey, chatUrl };
 }
 
+/**
+ * Sends an OpenAI-compatible chat completion using SSE streaming so relays and
+ * reverse proxies keep the connection alive while reasoning models think, then
+ * reassembles the visible `content` deltas. Falls back seamlessly when a relay
+ * ignores `stream: true` and replies with a regular JSON envelope.
+ */
 async function openaiChat(opts: {
+  slot?: RelaySlot;
   model: string;
   messages: Array<{ role: string; content: string }>;
   /** Required on purpose: a call site that forgets it cannot be cancelled. */
   signal: AbortSignal;
 }): Promise<string> {
-  const { apiKey, chatUrl } = await getOpenaiConfig();
+  const { apiKey, chatUrl } = await getOpenaiConfig(opts.slot ?? "openai");
 
-  const res = await fetch(chatUrl, {
+  let res: Response;
+  try {
+    res = await fetch(chatUrl, {
       redirect: "error",
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: opts.model,
-      messages: opts.messages,
-    }),
-    signal: opts.signal,
-  });
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: opts.model,
+        stream: true,
+        messages: opts.messages,
+      }),
+      signal: opts.signal,
+    });
+  } catch (err) {
+    if (opts.signal.aborted) throw err;
+    throw new Error(formatFetchError(err), { cause: err });
+  }
 
-  const text = await res.text();
   if (!res.ok) {
+    const text = await res.text();
     let errMsg = `HTTP ${res.status}`;
     try {
       const body = JSON.parse(text);
@@ -82,6 +112,33 @@ async function openaiChat(opts: {
     throw new Error(errMsg);
   }
 
+  const contentType = res.headers.get("content-type") ?? "";
+  if (contentType.includes("text/event-stream") && res.body) {
+    let assembled = "";
+    for await (const frame of readSSE(res.body)) {
+      opts.signal.throwIfAborted();
+      if (frame.data === "[DONE]") break;
+      let packet: { error?: { message?: unknown }; choices?: { delta?: { content?: unknown }; message?: { content?: unknown } }[] };
+      try {
+        packet = JSON.parse(frame.data);
+      } catch {
+        continue;
+      }
+      if (packet.error) {
+        const msg = typeof packet.error.message === "string" ? packet.error.message : "Provider stream failed";
+        throw new Error(msg);
+      }
+      const choice = packet.choices?.[0];
+      const delta = choice?.delta?.content ?? choice?.message?.content;
+      if (typeof delta === "string" && delta) assembled += delta;
+    }
+    if (!assembled) {
+      throw new Error("OpenAI stream returned empty content");
+    }
+    return assembled;
+  }
+
+  const text = await res.text();
   const body = JSON.parse(text);
   const content = body?.choices?.[0]?.message?.content;
   if (typeof content !== "string") {
@@ -95,18 +152,19 @@ async function openaiChat(opts: {
 // ---------------------------------------------------------------------------
 
 export async function openaiGenerateCards(
-  words: string[], signal?: AbortSignal,
+  words: string[], signal?: AbortSignal, slot: RelaySlot = "openai",
 ): Promise<{ success: ParsedCard[]; failed: { word: string; error: string }[] }> {
   await acquireSemaphore(openaiSemaphore);
   try {
     const languageInstruction = await getExplanationLanguageInstruction();
     return await runWithModelFallback({
-      primaryKeys: ["cards_openai_model"],
+      primaryKeys: slotModelKeys(slot, "cards", "primary"),
       primaryFallback: "",
-      fallbackKeys: ["cards_openai_fallback_model"],
+      fallbackKeys: slotModelKeys(slot, "cards", "fallback"),
       label: "generateCards (OpenAI)", signal,
       run: async (model, signal) => {
         const text = await openaiChat({
+          slot,
           signal,
           model,
           messages: [
@@ -177,7 +235,7 @@ export async function openaiGenerateCards(
 // ---------------------------------------------------------------------------
 
 export async function openaiGenerateDeepLayer(
-  word: string, signal?: AbortSignal,
+  word: string, signal?: AbortSignal, slot: RelaySlot = "openai",
 ): Promise<{
   familyComparison: unknown[];
   familyBoundaryNote?: string;
@@ -190,13 +248,17 @@ export async function openaiGenerateDeepLayer(
   try {
     const languageInstruction = await getExplanationLanguageInstruction();
     return await runWithModelFallback({
-      primaryKeys: ["deep_openai_model"],
+      primaryKeys: slotModelKeys(slot, "deep", "primary"),
       primaryFallback: "",
-      fallbackKeys: ["deep_openai_fallback_model"],
+      fallbackKeys: slotModelKeys(slot, "deep", "fallback"),
       label: "generateDeepLayer (OpenAI)", signal,
       timeoutMultiplier: 2,
+      // Deep analysis already gets 2× the base timeout; if a slow model exhausts
+      // the entire budget, switch straight to the fallback instead of waiting 3×.
+      retryOnTimeout: false,
       run: async (model, signal) => {
         const text = await openaiChat({
+          slot,
           signal,
           model,
           messages: [
@@ -236,16 +298,17 @@ export async function openaiGenerateDeepLayer(
 // openaiExtractWords
 // ---------------------------------------------------------------------------
 
-export async function openaiExtractWords(text: string): Promise<string[]> {
+export async function openaiExtractWords(text: string, slot: RelaySlot = "openai"): Promise<string[]> {
   await acquireSemaphore(openaiSemaphore);
   try {
     return await runWithModelFallback({
-      primaryKeys: ["utility_openai_model"],
+      primaryKeys: slotModelKeys(slot, "utility", "primary"),
       primaryFallback: "",
-      fallbackKeys: ["utility_openai_fallback_model"],
+      fallbackKeys: slotModelKeys(slot, "utility", "fallback"),
       label: "extractWords (OpenAI)",
       run: async (model, signal) => {
         const raw = await openaiChat({
+          slot,
           signal,
           model,
           messages: [
@@ -282,16 +345,17 @@ ${text}`,
 // openaiJson — one attempt; the task that asked validates the answer
 // ---------------------------------------------------------------------------
 
-export async function openaiJson(opts: JsonCall): Promise<unknown> {
+export async function openaiJson(opts: JsonCall, slot: RelaySlot = "openai"): Promise<unknown> {
   return runJsonCall({
     semaphore: openaiSemaphore,
-    modelKeys: [`${opts.route}_openai_model`, "cards_openai_model"],
+    modelKeys: slotDirectModelKeys(slot, opts.route),
     defaultModel: "",
     label: `${opts.label} (OpenAI)`,
     signal: opts.signal,
     retryFast: opts.retryFast,
     run: (model, signal) =>
       openaiChat({
+        slot,
         signal,
         model,
         messages: [
@@ -307,18 +371,18 @@ export async function openaiJson(opts: JsonCall): Promise<unknown> {
 
 /** Uses the same provider, model and slot as the JSON path, without buffering
  *  a whole reply. Once a delta has arrived a retry would repeat visible words. */
-export async function openaiTextStream(opts: StreamCall): Promise<string> {
+export async function openaiTextStream(opts: StreamCall, slot: RelaySlot = "openai"): Promise<string> {
   let received = false;
   return runTextCall({
     semaphore: openaiSemaphore,
-    modelKeys: [`${opts.route}_openai_model`, "cards_openai_model"],
+    modelKeys: slotDirectModelKeys(slot, opts.route),
     defaultModel: "",
     label: `${opts.label} (OpenAI)`,
     signal: opts.signal,
     retryFast: opts.retryFast,
     canRetry: () => !received,
     run: async (model, signal) => {
-      const { apiKey, chatUrl } = await getOpenaiConfig();
+      const { apiKey, chatUrl } = await getOpenaiConfig(slot);
       const res = await fetch(chatUrl, {
       redirect: "error",
         method: "POST",

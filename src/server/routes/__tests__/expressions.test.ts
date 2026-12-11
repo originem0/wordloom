@@ -147,18 +147,18 @@ describe("passage notes on the original", () => {
     expect(model).not.toHaveBeenCalled();
   });
 
-  it("withholds both an annotation and its existence until an explicit reveal", async () => {
+  it("keeps passage notes readable and editable while an entry is active", async () => {
     const { id } = await entry({ text: sentence });
     const after = { ...content, body: MARKER };
     await edit(id, { ...second, before: null, after });
     const list = (await (await req("/api/expressions")).json()) as ExpressionListResponse;
     expect(list.expressions[0]).not.toHaveProperty("passageNotes");
-    expect((await (await patch(id, { status: "active", intent: "怎样指明另一种办法" })).json())).toMatchObject({ masked: true, passageNotes: [] });
-    expect((await edit(id, { ...second, before: after, after: null })).status).toBe(409);
-    const reveal = await req(`/api/expressions/${id}/reveal`, { body: { cue: "masked" } });
-    expect(await reveal.json()).toMatchObject({ masked: false, passageNotes: [{ ...second, ...after }] });
+    expect((await (await patch(id, { status: "active", intent: "怎样指明另一种办法" })).json())).toMatchObject({
+      masked: false,
+      passageNotes: [{ ...second, ...after }],
+    });
+    expect((await edit(id, { ...second, before: after, after: null })).status).toBe(200);
     expect((await detailOf(id)).passageNotes).toEqual([]);
-    expect((await metRows(id)).map((r) => r.kind)).toEqual(["met", "reveal"]);
     expect(printed()).not.toContain(MARKER);
   });
 
@@ -200,7 +200,7 @@ describe("permanently deleting an expression", () => {
     expect(await metRows(other.id)).toHaveLength(1);
     expect(await db.select().from(talkTurns).all()).toHaveLength(1);
     const thread = await (await req(`/api/expressions/talk/${now}`)).json() as TalkThreadResponse;
-    expect(thread.turns[0]).toMatchObject({ reply: "Its reply remains.", mine: [] });
+    expect(thread.turns[0]).toMatchObject({ reply: "Its reply remains.", usedExpressions: [] });
     expect((await req(`/api/expressions/${target.id}`)).status).toBe(404);
     expect(model).not.toHaveBeenCalled();
     expect(printed()).not.toContain(MARKER);
@@ -251,16 +251,18 @@ describe("the guard on the expression library", () => {
       "GET /api/expressions/try",
       "PATCH /api/expressions/1",
       "PATCH /api/expressions/1/passage-notes",
+      "PATCH /api/expressions/talk/1/focus",
       "POST /api/expressions",
       "POST /api/expressions/1/annotate",
       "POST /api/expressions/1/attempts",
       "POST /api/expressions/1/encounters",
-      "POST /api/expressions/1/reveal",
       "POST /api/expressions/attempts/1/judge",
       "POST /api/expressions/attempts/1/overturn",
       "POST /api/expressions/pick",
+      "POST /api/expressions/practice",
       "POST /api/expressions/speech",
       "POST /api/expressions/talk",
+      "POST /api/expressions/talk/1/review",
       "POST /api/expressions/talk/turn/1/coach",
     ]);
   });
@@ -672,8 +674,9 @@ describe("the list and the detail", () => {
     expect(list.map((e) => e.id)).toEqual([c.detail.id, b.detail.id, a.detail.id]);
     expect(list[2]).toEqual({
       id: a.detail.id, status: "seen", masked: false, text: "Fair enough.", focus: null,
-      intent: null, intentBy: null, sourceType: "book", sourceTitle: "Normal People",
+      intent: null, intentBy: null, aiIntent: null, sourceType: "book", sourceTitle: "Normal People",
       occurredAt: 1_600_000_000_000, createdAt: a.detail.createdAt, updatedAt: a.detail.updatedAt,
+      level: 0, dueAt: null, due: false, snoozedUntil: null,
       produced: false, graduated: false, queued: false,
     });
     expect(list[1]).toMatchObject({ focus: "kind of", sourceType: null, sourceTitle: null });
@@ -922,27 +925,21 @@ describe("the 想用 layer", () => {
       .set({ status: "active", intent: INTENT, intentBy: "self", activeSince: since })
       .where(eq(expressions.id, id));
   }
-  /** Passes that count: one on each lower bound after `since`. */
+  /** Passes that count: one on each v4 lower bound starting at `since`. */
   async function climb(id: number, since: number, times: number) {
     let t = since;
-    for (const days of [1, 3, 7, 14, 30].slice(0, times)) {
+    for (const days of [0, 1, 3, 7].slice(0, times)) {
       t += days * DAY;
       await db.insert(encounters).values({ expressionId: id, kind: "attempt", text: "I used it.", cue: "need", outcome: "pass", createdAt: t });
     }
   }
 
-  it("takes an entry only with an intent, and starts its clock then", async () => {
+  it("allows moving to active without an intent and starts its clock then", async () => {
     const { id } = await entry();
-    const before = await row(id);
-    const refused = await patch(id, { status: "active", note: "would have been saved" });
-    expect(refused.status).toBe(400);
-    expect(await refused.json()).toMatchObject({ code: "INTENT_REQUIRED" });
-    expect(await row(id)).toEqual(before);
-
     const started = Date.now();
-    const res = await patch(id, { status: "active", intent: INTENT, intentBy: "find" });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ status: "active", intent: INTENT, intentBy: "find" });
+    const activated = await patch(id, { status: "active", note: "saved cleanly" });
+    expect(activated.status).toBe(200);
+    expect(await activated.json()).toMatchObject({ status: "active", intent: null, note: "saved cleanly" });
     const { activeSince } = await row(id);
     expect(activeSince).toBeGreaterThanOrEqual(started);
     // Saying it again restarts nothing, and none of this is on the timeline.
@@ -951,14 +948,12 @@ describe("the 想用 layer", () => {
     expect(await metRows(id)).toHaveLength(1);
   });
 
-  it("keeps its intent for as long as it is there", async () => {
+  it("allows updating or clearing intent while active", async () => {
     const { id } = await entry();
-    await patch(id, { intent: INTENT });
-    expect((await patch(id, { status: "active" })).status).toBe(200);
+    await patch(id, { intent: INTENT, status: "active" });
     const cleared = await patch(id, { intent: null });
-    expect(cleared.status).toBe(400);
-    expect(await cleared.json()).toMatchObject({ code: "INTENT_REQUIRED" });
-    expect((await row(id)).intent).toBe(INTENT);
+    expect(cleared.status).toBe(200);
+    expect((await row(id)).intent).toBeNull();
     expect((await patch(id, { intent: "我想说现在腾不出手" })).status).toBe(200);
   });
 
@@ -973,8 +968,7 @@ describe("the 想用 layer", () => {
     expect(await metRows(id)).toHaveLength(1);
   });
 
-  // P2 acceptance: once an entry is in 想用, its English is in no response body.
-  it("is served without its English by every route that answers with it", async () => {
+  it("serves full originals, notes, gloss, and timeline even while active (no server-side masking)", async () => {
     const { id, createdAt } = await entry({
       text: `I'm kind of ${MARKER} right now.`, focus: `kind of ${MARKER}`, textBefore: `before ${MARKER}`,
       sourceType: "book", sourceTitle: "Normal People", sourceLocator: `p. ${MARKER}`, occurredAt: 1_600_000_000_000,
@@ -999,71 +993,45 @@ describe("the 想用 layer", () => {
     ];
     expect(answers.map((res) => res.status)).toEqual([200, 200, 200, 201, 200, 409]);
     const bodies = await Promise.all(answers.map((res) => res.text()));
-    for (const body of bodies) expect(body).not.toContain(MARKER);
 
-    // What is left: the intent, where and when it was met, and the bare timeline.
     const detail = await detailOf(id);
     expect(detail).toMatchObject({
-      status: "active", masked: true, text: null, focus: null, note: null, gloss: null, aiIntent: null, annotated: true,
+      status: "active", masked: false, text: `I'm kind of ${MARKER} right now.`, focus: `kind of ${MARKER}`,
+      note: `another ${MARKER}`, gloss: `gloss ${MARKER}`, aiIntent: `我想说 ${MARKER}`, annotated: true,
       intent: INTENT, sourceType: "book", sourceTitle: "Normal People", occurredAt: 1_600_000_000_000,
     });
     expect(detail.timeline.map((e) => [e.kind, e.cue, e.outcome])).toEqual([
       ["met", null, null], ["attempt", "need", "fail"], ["met", null, null],
     ]);
-    for (const e of detail.timeline) {
-      expect(e).toMatchObject({
-        text: null, textBefore: null, myAttempt: null, feedback: null,
-        sourceType: null, sourceTitle: null, sourceLocator: null,
-      });
-    }
-    // A row keeps its time, the one the user gave included: the masked timeline dates it as the entry does.
     expect(detail.timeline[0].occurredAt).toBe(1_600_000_000_000);
     expect((JSON.parse(bodies[5]) as DuplicateResponse).existing).toEqual([
-      { id, masked: true, text: null, intent: INTENT, createdAt },
+      { id, masked: false, text: `I'm kind of ${MARKER} right now.`, intent: INTENT, createdAt },
     ]);
   });
 
-  it("shows everything again once the entry is back in 见过, or has graduated", async () => {
+  it("graduates after 4 spaced independent passes", async () => {
     const since = Date.now() - 100 * DAY;
     const climbing = await entry({ text: `kind of ${MARKER}` });
     await activate(climbing.id, since);
-    await climb(climbing.id, since, 4);
-    expect(await detailOf(climbing.id)).toMatchObject({ masked: true, text: null, produced: true, graduated: false });
-    expect(await (await patch(climbing.id, { status: "seen" })).json()).toMatchObject({
-      masked: false, text: `kind of ${MARKER}`, produced: true,
-    });
+    await climb(climbing.id, since, 3);
+    expect(await detailOf(climbing.id)).toMatchObject({ masked: false, text: `kind of ${MARKER}`, level: 3, produced: true, graduated: false });
 
     const done = await capture({ text: `sort of ${MARKER}` });
     await activate(done.detail.id, since);
-    await climb(done.detail.id, since, 5);
+    await climb(done.detail.id, since, 4);
     const read = await detailOf(done.detail.id);
-    expect(read).toMatchObject({ status: "active", masked: false, text: `sort of ${MARKER}`, produced: true, graduated: true });
+    expect(read).toMatchObject({ status: "active", masked: false, text: `sort of ${MARKER}`, level: 4, produced: true, graduated: true, dueAt: null });
     expect(read.timeline[0].text).toBe(`sort of ${MARKER}`);
   });
 
-  it("asks the twelve that entered first, and lets the thirteenth wait for a place", async () => {
+  it("allows any number of active entries without queueing", async () => {
     const since = 1_700_000_000_000;
-    const ids: number[] = [];
     for (let i = 0; i < 13; i++) {
       const { detail } = await capture({ text: `entry ${i}` });
       await activate(detail.id, since + i);
-      ids.push(detail.id);
     }
-    const queued = async () => {
-      const { expressions: list } = (await (await req("/api/expressions")).json()) as ExpressionListResponse;
-      return list.filter((e) => e.queued).map((e) => e.id);
-    };
-    expect(await queued()).toEqual([ids[12]]);
-    // An entry that reaches level 3 gives its place up; back at zero it needs one again.
-    await climb(ids[0], since, 3);
-    expect(await queued()).toEqual([]);
-    await db.insert(encounters).values({
-      expressionId: ids[0], kind: "attempt", text: "I missed it.", cue: "need", outcome: "fail", createdAt: since + 40 * DAY,
-    });
-    expect(await queued()).toEqual([ids[12]]);
-    // Leaving the layer frees a place as well.
-    await patch(ids[3], { status: "seen" });
-    expect(await queued()).toEqual([]);
+    const { expressions: list } = (await (await req("/api/expressions")).json()) as ExpressionListResponse;
+    expect(list.filter((e) => e.queued)).toEqual([]);
   });
 });
 

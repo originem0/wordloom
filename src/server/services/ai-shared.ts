@@ -19,6 +19,9 @@ export const AI_BUSY = "AI_BUSY";
 // Settings helpers
 // ---------------------------------------------------------------------------
 
+export type RelaySlot = "gemini" | "openai";
+export type RelayProtocol = "openai" | "gemini";
+
 export async function getSetting(key: string): Promise<string> {
   const row = await db
     .select()
@@ -28,7 +31,7 @@ export async function getSetting(key: string): Promise<string> {
   return row?.value ?? "";
 }
 
-export async function getProviderCredentials(provider: "gemini" | "openai") {
+export async function getProviderCredentials(provider: RelaySlot) {
   const key = provider + "_api_key";
   const url = provider + "_base_url";
   const rows = await db.select().from(settings).where(inArray(settings.key, [key, url])).all();
@@ -36,8 +39,47 @@ export async function getProviderCredentials(provider: "gemini" | "openai") {
   return { apiKey: values[key] ?? "", baseUrl: values[url] ?? "" };
 }
 
-export function providerOrigin(provider: string, base: string): string | null {
-  if (!base.trim()) return provider === "gemini" ? "https://generativelanguage.googleapis.com" : "";
+/**
+ * Resolve credentials and wire protocol for a relay slot.
+ * Slot 1 stores under `gemini_*` and Slot 2 under `openai_*` for seamless
+ * backwards compatibility, while either slot can run OpenAI-compatible or
+ * Gemini-native protocol via `${slot}_protocol`.
+ */
+export async function getRelayConfig(slot: RelaySlot): Promise<{
+  slot: RelaySlot;
+  apiKey: string;
+  baseUrl: string;
+  protocol: RelayProtocol;
+  name: string;
+}> {
+  const keyCol = `${slot}_api_key`;
+  const urlCol = `${slot}_base_url`;
+  const protoCol = `${slot}_protocol`;
+  const nameCol = `${slot}_name`;
+  const rows = await db
+    .select()
+    .from(settings)
+    .where(inArray(settings.key, [keyCol, urlCol, protoCol, nameCol]))
+    .all();
+  const values = Object.fromEntries(rows.map((row) => [row.key, row.value.trim()]));
+  const rawProto = (values[protoCol] ?? "").toLowerCase();
+  const protocol: RelayProtocol =
+    rawProto === "openai" || rawProto === "gemini"
+      ? rawProto
+      : slot === "gemini"
+        ? "gemini"
+        : "openai";
+  return {
+    slot,
+    apiKey: values[keyCol] ?? "",
+    baseUrl: values[urlCol] ?? "",
+    protocol,
+    name: values[nameCol] ?? "",
+  };
+}
+
+export function providerOrigin(protocolOrSlot: string, base: string): string | null {
+  if (!base.trim()) return protocolOrSlot === "gemini" ? "https://generativelanguage.googleapis.com" : "";
   try {
     const url = new URL(base);
     return ["https:", "http:"].includes(url.protocol) && !url.username && !url.password ? url.origin : null;
@@ -69,6 +111,55 @@ export async function getRuntimeSettings(): Promise<{ timeoutMs: number; maxRetr
 }
 
 // ---------------------------------------------------------------------------
+// Environment proxy detection & network error formatting
+// ---------------------------------------------------------------------------
+
+export interface EnvProxyStatus {
+  configured: boolean;
+  enabled: boolean;
+  hostLabel: string | null;
+}
+
+/**
+ * Inspect whether an outbound HTTP(S) proxy is configured in the environment
+ * and whether Node's built-in fetch is actually using it. Never exposes proxy
+ * credentials — only `host:port` is returned for logs/hints.
+ */
+export function getEnvProxyStatus(
+  env: NodeJS.ProcessEnv = process.env,
+  execArgv: string[] = process.execArgv,
+): EnvProxyStatus {
+  const raw = (env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || "").trim();
+  if (!raw) return { configured: false, enabled: false, hostLabel: null };
+  let hostLabel: string | null = null;
+  try {
+    const parsed = new URL(raw);
+    hostLabel = parsed.host || null;
+  } catch {
+    hostLabel = null;
+  }
+  const enabled = env.NODE_USE_ENV_PROXY === "1" || execArgv.includes("--use-env-proxy");
+  return { configured: true, enabled, hostLabel };
+}
+
+/** Unwrap undici's opaque "fetch failed" into its root cause + proxy hint if relevant. */
+export function formatFetchError(err: unknown): string {
+  const base = err instanceof Error ? err.message : String(err);
+  const cause = err instanceof Error ? (err as Error & { cause?: unknown }).cause : undefined;
+  const causeObj = cause && typeof cause === "object" ? (cause as { code?: unknown; message?: unknown }) : null;
+  const code = typeof causeObj?.code === "string" ? causeObj.code : "";
+  const detail = code && !base.includes(code) ? `${base} (${code})` : base;
+  if (/fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|terminated/i.test(detail)) {
+    const proxy = getEnvProxyStatus();
+    if (proxy.configured && !proxy.enabled) {
+      const target = proxy.hostLabel ? ` (${proxy.hostLabel})` : "";
+      return `${detail} — proxy env var detected${target} but NODE_USE_ENV_PROXY=1 is not enabled; start with pnpm start or NODE_USE_ENV_PROXY=1`;
+    }
+  }
+  return detail;
+}
+
+// ---------------------------------------------------------------------------
 // Retry with exponential back-off
 // ---------------------------------------------------------------------------
 
@@ -77,19 +168,24 @@ export async function retryWithBackoff<T>(
   maxRetries = 3,
   initialDelay = 2000,
   signal?: AbortSignal,
+  opts: { retryOnTimeout?: boolean } = {},
 ): Promise<T> {
+  const { retryOnTimeout = true } = opts;
   let lastError: unknown;
   for (let attempt = 0; attempt < maxRetries; attempt++) {
     signal?.throwIfAborted();
     try {
       return await fn();
     } catch (error: unknown) {
+      signal?.throwIfAborted();
       lastError = error;
       const msg =
         error instanceof Error ? error.message : String(error);
-      // Only retry on transient errors
+      const isTimeout = /^timeout after \d+ms$/i.test(msg);
+      if (isTimeout && !retryOnTimeout) throw error;
+      // Only retry on transient errors (including mid-stream `terminated` disconnects)
       const shouldRetry =
-        /502|503|overloaded|429|rate.limit|UNAVAILABLE|network|timeout|fetch|ECONNRESET|socket|SSL|TLS|eof|abort|getoxsrf/i.test(
+        /502|503|overloaded|429|rate.limit|UNAVAILABLE|network|timeout|fetch|ECONNRESET|terminated|socket|SSL|TLS|eof|abort|getoxsrf/i.test(
           msg,
         );
       // Never retry on quota/billing/auth errors
@@ -148,12 +244,13 @@ export async function runWithRetries<T>(
   fn: (signal: AbortSignal) => Promise<T>,
   timeoutMultiplier = 1,
   signal?: AbortSignal,
+  opts: { retryOnTimeout?: boolean } = {},
 ): Promise<T> {
   const { timeoutMs, maxRetries } = await getRuntimeSettings();
   const effectiveTimeout = Math.round(timeoutMs * timeoutMultiplier);
   return await retryWithBackoff(
     () => withTimeout(fn, effectiveTimeout, signal),
-    maxRetries, 2000, signal,
+    maxRetries, 2000, signal, opts,
   );
 }
 
@@ -182,24 +279,27 @@ export async function runWithModelFallback<T>(opts: {
   /** `signal` aborts when this attempt times out — pass it to the HTTP call. */
   run: (model: string, signal: AbortSignal) => Promise<T>;
   timeoutMultiplier?: number;
+  /** Set false for long single-shot calls (e.g. deep analysis) so a full timeout fails over to the fallback model instead of repeating 3 × 120s. */
+  retryOnTimeout?: boolean;
   signal?: AbortSignal;
 }): Promise<T> {
   const pref = await getModelPreference(opts.primaryKeys, opts.primaryFallback, opts.fallbackKeys);
   const mult = opts.timeoutMultiplier ?? 1;
+  const retryOpts = { retryOnTimeout: opts.retryOnTimeout ?? true };
 
   if (!pref.primary) {
     throw new Error(`No model configured for ${opts.label}. Set it in AI Providers.`);
   }
 
   try {
-    return await runWithRetries((signal) => opts.run(pref.primary, signal), mult, opts.signal);
+    return await runWithRetries((signal) => opts.run(pref.primary, signal), mult, opts.signal, retryOpts);
   } catch (primaryError) {
     opts.signal?.throwIfAborted();
     if (!pref.fallback) throw primaryError;
     const pMsg = primaryError instanceof Error ? primaryError.message : String(primaryError);
     console.warn(`${opts.label}: primary model ${pref.primary} failed (${pMsg.slice(0, 150)}), trying fallback ${pref.fallback}`);
     try {
-      return await runWithRetries((signal) => opts.run(pref.fallback!, signal), mult, opts.signal);
+      return await runWithRetries((signal) => opts.run(pref.fallback!, signal), mult, opts.signal, retryOpts);
     } catch (fallbackError) {
       const p = primaryError instanceof Error ? primaryError.message : String(primaryError);
       const f = fallbackError instanceof Error ? fallbackError.message : String(fallbackError);
@@ -229,8 +329,8 @@ export interface StreamCall extends JsonCall {
 }
 
 // The request waiting on this sits behind a reverse proxy, and nginx gives up
-// after 60 s by default. So this path ignores api_timeout_ms, api_max_retries
-// and the fallback models: one attempt, and past the cap it has failed.
+// after 60 s by default. This leaves room for the server to answer cleanly
+// instead of the proxy cutting the connection in half.
 const JSON_CALL_TIMEOUT_MS = 45_000;
 
 interface DirectCall {
@@ -250,7 +350,7 @@ export async function runTextCall(opts: DirectCall): Promise<string> {
   if (!model) throw new Error(`No model configured for ${opts.label}. Set it in AI Providers.`);
   // The wait for a slot runs on the same clock as the call. Taken before the
   // clock started, a call queued behind a batch of cards could hold its
-  // request for the queue's 30 s and then for 45 more.
+  // request for the queue's 30 s and then for the full 45 s on top.
   return withTimeout(async (signal) => {
     await acquireSemaphore(opts.semaphore);
     try {

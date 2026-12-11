@@ -13,12 +13,13 @@ export default defineConfig({
     react(),
     tailwindcss(),
     VitePWA({
-      registerType: "prompt",
+      registerType: "autoUpdate",
       // index.html links the install manifest in public/ for both dev and production.
       manifest: false,
       includeAssets: ["manifest.json"],
       workbox: {
         cacheId: "wordloom",
+        cleanupOutdatedCaches: true,
         globPatterns: ["**/*.{js,css,html,svg,png,woff2}"],
         runtimeCaching,
       },

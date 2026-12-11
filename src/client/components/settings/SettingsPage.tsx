@@ -41,8 +41,8 @@ const DEFAULTS: Record<string, string> = {
 
 const promptStages = {
   reply: ["对谈回复", "Conversation reply"],
-  coach: ["学习反馈", "Learning feedback"],
-  combined: ["非流式对谈（一次生成回复与反馈）", "Non-streaming conversation (reply and feedback together)"],
+  coach: ["单句拆解", "On-demand turn breakdown"],
+  review: ["整场复盘", "End-of-thread review"],
 } as const;
 type PromptStage = keyof typeof promptStages;
 
@@ -315,7 +315,7 @@ export function SettingsPage() {
         <>
           <SectionHeader>{t("表达与对谈", "Expressions & Conversation")}</SectionHeader>
           <SettingRow title={t("对谈提示词", "Conversation prompts")}
-            subtitle={t("对谈先生成英语回复，再整理学习反馈。展开查看每一步发给模型的系统提示词。", "Conversation generates an English reply, then prepares learning feedback. View the system prompt used for each step.")} lazy>
+            subtitle={t("查看对谈回复、单句拆解和整场复盘发给模型的系统提示词。", "View the system prompts used for conversation replies, on-demand turn breakdowns, and end-of-thread reviews.")} lazy>
             <ConversationPrompts />
           </SettingRow>
         </>

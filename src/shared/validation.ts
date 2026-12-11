@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { EXPRESSION_LIMITS, EXPRESSION_STATUSES, SOURCE_TYPES } from "./expressions.js";
+import { EXPRESSION_LIMITS, EXPRESSION_STATUSES, SOURCE_TYPES, TALK_FOCUS_LIMIT } from "./expressions.js";
 
 // --- Request schemas ---
 
@@ -37,6 +37,9 @@ export const captureRequestSchema = z.object({
   text: verbatimText,
   focusRange: focusRange.optional(),
   focus: z.string().max(EXPRESSION_LIMITS.focus).optional(),
+  intent: label(EXPRESSION_LIMITS.intent).optional(),
+  intentBy: z.enum(["self", "find", "paste", "ai"]).optional(),
+  status: z.enum(EXPRESSION_STATUSES).optional(),
   force: z.boolean().optional(),
   found: z.object({ need: said, attempt: attempt.optional() }).optional(),
   ...encounterSource,
@@ -52,6 +55,7 @@ export const expressionPatchSchema = z.object({
   intent: label(EXPRESSION_LIMITS.intent).nullable().optional(),
   intentBy: z.enum(["self", "find", "paste", "ai"]).optional(),
   status: z.enum(EXPRESSION_STATUSES).optional(),
+  snoozedUntil: z.number().int().positive().nullable().optional(),
   occurredAt: z.number().int().positive().optional(),
 });
 
@@ -67,22 +71,31 @@ export const passageNoteChangeSchema = z.object({
   after: passageContent.nullable(),
 }).refine((v) => v.start < v.end && (v.before !== null || v.after !== null));
 
-export const revealRequestSchema = z.object({ cue: z.enum(["masked", "none", "need", "scene"]) });
-
 export const attemptRequestSchema = z.object({
   targetVersion: z.number().int().nonnegative().optional(),
   text: attempt.refine((s) => s.trim().length > 0),
   cue: z.enum(["none", "need", "scene", "revealed"]),
-  // A stored scene, the intent, or in 对谈 the message that found the entry.
   prompt: z.string().min(1).max(EXPRESSION_LIMITS.said),
 });
 
+export const practiceRequestSchema = z.object({
+  expressionIds: z.array(z.number().int().positive()).min(1).max(3),
+  text: attempt.refine((s) => s.trim().length > 0),
+  revealedIds: z.array(z.number().int().positive()).max(3).optional(),
+  prompt: z.string().max(EXPRESSION_LIMITS.said).optional(),
+});
+
 export const overturnRequestSchema = z.object({ outcome: z.enum(["pass", "fail"]) });
+
+export const talkFocusRequestSchema = z.object({
+  focusIds: z.array(z.number().int().positive()).max(TALK_FOCUS_LIMIT),
+});
 
 export const talkRequestSchema = z.object({
   messageId: z.string().uuid().optional(),
   said,
   thread: z.number().int().positive().optional(),
+  focusIds: z.array(z.number().int().positive()).max(TALK_FOCUS_LIMIT).optional(),
 });
 
 export const pickRequestSchema = z.object({
