@@ -328,3 +328,14 @@ P2 页面这边补全的（05 说的是接口）：
    - 深度分析改为 `retryOnTimeout: false`（打满 2× 超时后直接切换备选模型，不再 3× 重复等待），`retryWithBackoff` 补齐 `terminated` 流中断重试与取消信号即时退出；`PUT /api/settings` 变更影响深度分析的配置时自动调用 `cancelActiveJobs(["deep", "deep-batch"])` 释放去重 `workKey` 并中止旧上游请求；词卡详情加载条增加 `ElapsedSeconds` 实时读秒和管理员「取消」按钮。
 
 验证：`pnpm exec tsc -b --force`、`pnpm lint`、`pnpm exec vitest run`（51 个测试文件 / 684 项测试全通过）和 `pnpm build` 全部通过；本机实测通过代理验证双中转站模型拉取、流式测活与 `card=3384` 深度分析入库。用户真实召回/判定评测样本与线上反代验收仍留待后续。
+
+## 19. 2026-12-18 表达练习重构、路由容错、核心意象必填 SVG 与全局持久任务
+
+本轮聚焦实际使用中暴露出的四类体验与稳定性问题：
+
+1. **AI Providers 与传输层修复**：完善双中转站 SSE 探针与 OpenAI/Gemini 传输兼容，为 `expressions` 路由开放备选模型（`AIProvidersPage.tsx`、`ai-shared.ts` `runTextCall`：`JSON_CALL_TIMEOUT_MS = 45s` 总预算内主模型限时 25s、超时或遇暂态错误直切备选），`POST /api/expressions/:id/annotate` 失败响应透传 `reason` 并在前端本地化为可读提示。
+2. **表达库批量管理、对谈增强与练习提取重构**：新增 `POST /api/expressions/batch-status` 与收下直接加入练习；补齐对谈自发用出判定与焦点表达筛选；将 `TryPanel.tsx` 重构为单卡聚焦提取（`1 / N` 进度、优先显示中文练习场景与意图锚点、绝不回退直接展示英文目标句、加入练习时后台自动补注、次要操作收拢到 `···` 菜单）。
+3. **词卡核心意象必填 SVG 且去除冗余例句**：更新 `DEEP_PROMPT`（`src/server/services/ai-prompts.ts`）要求所有词（含抽象词）必须生成 `coreSvg`，去掉 `coreImageExample` 并在 `CoreImageVisual.tsx` 移除 `.core-example` 渲染，避免与下方搭配/场景激活例句重复；`POST /api/cards/:id/deep?force=1` 与词卡顶栏「补图 / 重生成」按钮支持为旧卡补图。
+4. **自动深度分析与全局任务持久化**：`POST /api/cards/generate?async=1` 创建新词卡后自动排队 `deep-batch` 并返回 `deepBatchJobId`；将单卡深度分析、批量深度分析与表达补注全部迁入全局 `useTaskStore` / `TaskPanel`，服务端 `POST /api/expressions/:id/annotate?join=1` 复用捕获/激活触发的在途后台补注避免重复调模型。关弹窗或切换页面不再中断生成或吞掉失败提示，失败统一弹 toast 并在任务面板和详情页保留重试入口。
+
+验证：`npx tsc -b --force`、`pnpm lint`、`pnpm test`（51 个测试文件 / 704 项测试全通过）、`pnpm build` 全部通过，已重启线上 `wordloom.service` 并确认 `/api/health` 返回 `{"ok":true}`。
