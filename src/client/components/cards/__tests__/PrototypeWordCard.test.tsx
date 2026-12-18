@@ -368,12 +368,12 @@ const oldScene = {
   coreImageText: "旧图里有一堵石墙。",
 };
 
-describe("the scene, explanation and example on a word card", () => {
+describe("the scene and explanation on a word card", () => {
   it.each([
-    ["grim", "adjective", "读着报告", "眉头", "Her expression was grim as she read the report.", "grim"],
-    ["resume", "verb", "同一个预算问题", "同一个预算", "After lunch, they resumed their discussion.", "resumed"],
-    ["spontaneous", "adj", "听众就鼓起掌来", null, "The audience broke into spontaneous applause as the speech ended.", "spontaneous"],
-  ] as const)("replaces the entire old scene for %s", (word, pos, caption, alt, sentence, form) => {
+    ["grim", "adjective", "读着报告", "眉头"],
+    ["resume", "verb", "同一个预算问题", "同一个预算"],
+    ["spontaneous", "adj", "听众就鼓起掌来", null],
+  ] as const)("replaces the entire old scene for %s and omits redundant core example", (word, pos, caption, alt) => {
     const { container } = render(<PrototypeWordCard card={makeCard({ word, pos, schemaAnalysis: oldScene })} />);
     const scene = container.querySelector(".core-image")!;
     expect(scene.querySelector(".core-caption")).toHaveTextContent(caption);
@@ -381,8 +381,7 @@ describe("the scene, explanation and example on a word card", () => {
     expect(scene.querySelector("img")).toBeNull();
     if (alt) expect(screen.getByRole("img", { name: new RegExp(alt) })).toBeInTheDocument();
     else expect(scene.querySelector(".core-visual")).toBeNull();
-    expect(scene.querySelector(".core-example")).toHaveTextContent(sentence);
-    expect(scene.querySelector(".core-example strong")).toHaveTextContent(form);
+    expect(scene.querySelector(".core-example")).toBeNull();
     expect(mutate).not.toHaveBeenCalled();
   });
 
@@ -391,6 +390,7 @@ describe("the scene, explanation and example on a word card", () => {
     act(() => useAppStore.getState().setUiLanguage("en"));
     expect(screen.getByRole("img", { name: /report with a furrowed brow/ })).toBeInTheDocument();
     expect(container.querySelector(".core-caption")).toHaveTextContent("the news may be bad");
+    expect(container.querySelector(".core-example")).toBeNull();
     expect(mutate).not.toHaveBeenCalled();
   });
 
@@ -402,19 +402,19 @@ describe("the scene, explanation and example on a word card", () => {
     expect(scene.querySelector("svg, .core-example")).toBeNull();
   });
 
-  it("keeps a newly generated pair together, even on a word with reviewed artwork", () => {
+  it("keeps a newly generated SVG and caption together without rendering core-example", () => {
     const card = makeCard({ word: "grim", schemaAnalysis: {
-      coreSchema: "none", coreImageText: "医生表情凝重。", coreImageExample: "The doctor's expression was **grim**.",
+      coreSchema: "none", coreSvg: oldScene.coreSvg, coreImageText: "医生表情凝重。", coreImageExample: "The doctor's expression was **grim**.",
     } });
     const { container } = render(<PrototypeWordCard card={card} />);
     act(() => useAppStore.getState().setUiLanguage("en"));
     const scene = container.querySelector(".core-image")!;
     expect(scene).toHaveTextContent("医生表情凝重。");
-    expect(scene.querySelector(".core-example")).toHaveTextContent("The doctor's expression was grim.");
-    expect(scene.querySelector(".core-visual")).toBeNull();
+    expect(scene.querySelector("img")?.getAttribute("src")).toMatch(/^data:image\/svg\+xml/);
+    expect(scene.querySelector(".core-example")).toBeNull();
   });
 
-  it("retains the new caption and example if the paired image fails to load", () => {
+  it("retains the new caption if the paired image fails to load", () => {
     const { container } = render(<PrototypeWordCard card={makeCard({ word: "assume", schemaAnalysis: {
       coreSchema: "link", coreSvg: oldScene.coreSvg, coreImageText: "她接手了这个团队。",
       coreImageExample: "She **assumed** responsibility for the team.",
@@ -423,6 +423,6 @@ describe("the scene, explanation and example on a word card", () => {
     fireEvent.error(scene.querySelector("img")!);
     expect(scene.querySelector(".core-visual")).toBeNull();
     expect(scene).toHaveTextContent("她接手了这个团队。");
-    expect(scene.querySelector(".core-example")).toHaveTextContent("She assumed responsibility for the team.");
+    expect(scene.querySelector(".core-example")).toBeNull();
   });
 });

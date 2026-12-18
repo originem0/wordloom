@@ -143,7 +143,7 @@ describe("settings /test endpoint", () => {
     expect(body.result.parsedJson).toEqual({ ok: true, n: 1 });
 
     const [url, init] = mockFetch.mock.calls[0];
-    expect(String(url)).toContain("/v1beta/models/gemini-2.5-pro-bs:generateContent");
+    expect(String(url)).toContain("/v1beta/models/gemini-2.5-pro-bs:streamGenerateContent?alt=sse");
     expect(sentHeaders(init)["x-goog-api-key"]).toBe("test-key");
   });
 });
@@ -196,7 +196,7 @@ describe("settings /test endpoint — OpenAI model tests token budget", () => {
     return (await res.json()) as TestBody;
   }
 
-  it("deepModel test sends a large enough max_tokens for the deep JSON schema", async () => {
+  it("deepModel test omits max_tokens to stay compatible with strict reasoning models and live calls", async () => {
     const mockFetch = stubFetch(() => openaiChatResponse(VALID_DEEP_JSON, "stop"));
 
     const body = await requestModelTest(buildApp(), "deepModel");
@@ -204,9 +204,9 @@ describe("settings /test endpoint — OpenAI model tests token budget", () => {
 
     const [, init] = mockFetch.mock.calls[0];
     const sent = JSON.parse(String(init?.body));
-    // Real deep responses run 600+ tokens (verbose/pretty-printing models more);
-    // the old global 300 cap truncated them into invalid JSON.
-    expect(sent.max_tokens).toBeGreaterThanOrEqual(2000);
+    expect(sent).not.toHaveProperty("max_tokens");
+    expect(sent.stream).toBe(true);
+    expect(sent.messages[0].role).toBe("system");
   });
 
   it("deepModel test reports truncation when finish_reason=length instead of Invalid JSON", async () => {
@@ -216,7 +216,7 @@ describe("settings /test endpoint — OpenAI model tests token budget", () => {
     const body = await requestModelTest(buildApp(), "deepModel");
     expect(body.ok).toBe(false);
     expect(body.error.message).toMatch(/truncated/i);
-    expect(body.error.message).toMatch(/max_tokens/);
+    expect(body.error.message).toMatch(/finish_reason=length/);
     expect(body.error.message).not.toBe("Invalid JSON response");
   });
 });

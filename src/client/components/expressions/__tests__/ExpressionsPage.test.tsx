@@ -84,6 +84,19 @@ function answer(method: string, url: string, body: Record<string, unknown> | nul
   if (!server.configured) return json({ error: "Set AUTH_TOKEN to use private routes", code: "AUTH_NOT_CONFIGURED" }, 503);
   if (url === "/api/expressions/stats") return server.stats ? json(server.stats) : json({ error: "boom" }, 500);
   if (/^\/api\/expressions\/try(\?exclude=[\d,]+)?$/.test(url)) return json({ items: [] });
+  if (url === "/api/expressions/batch-status" && method === "POST") {
+    const ids = (body?.ids as number[]) ?? [];
+    const status = String(body?.status ?? "seen") as ExpressionDetail["status"];
+    const updated: number[] = [];
+    for (const e of server.entries) {
+      if (ids.includes(e.id) && e.status !== status) {
+        e.status = status;
+        e.updatedAt += 1;
+        updated.push(e.id);
+      }
+    }
+    return json({ updated: updated.length, ids: updated });
+  }
 
   const [, id, action] = /^\/api\/expressions(?:\/(\d+))?(?:\/([\w-]+))?$/.exec(url) ?? [];
   if (!id && method === "GET") return json({ expressions: server.entries });
@@ -197,9 +210,41 @@ describe("ExpressionsPage v4", () => {
     renderPage();
     await screen.findByText("Break the ice.");
     expect(rows()[0]).toContain("Sleep on it.");
-    expect(rows()[0]).toContain("在练 · 待练");
+    expect(rows()[0]).toContain("在练 · 第 2/4 阶 · 待练");
     expect(rows()[1]).toContain("已掌握 · 用出过");
     expect(rows()[2]).toContain("影视 · Friends");
+  });
+
+  it("supports batch adding expressions to practice from the list and sorts Practicing due-first", async () => {
+    const future = MET_AT + 5 * 86_400_000;
+    server.entries = [
+      entry({ id: 11, text: "Take it for granted.", status: "seen" }),
+      entry({ id: 12, text: "Bring it up.", status: "seen" }),
+      entry({ id: 13, text: "Mastered one.", status: "active", graduated: true, level: 4 }),
+      entry({ id: 14, text: "Upcoming one.", status: "active", due: false, dueAt: future, level: 2 }),
+      entry({ id: 15, text: "Due now.", status: "active", due: true, dueAt: MET_AT, level: 1 }),
+    ];
+    renderPage();
+    await screen.findByText("Take it for granted.");
+
+    // Switch to Practicing tab: due-first -> upcoming -> mastered.
+    fireEvent.click(screen.getByRole("button", { name: "在练" }));
+    expect(rows()[0]).toContain("Due now.");
+    expect(rows()[1]).toContain("Upcoming one.");
+    expect(rows()[1]).toContain("第 2/4 阶");
+    expect(rows()[2]).toContain("Mastered one.");
+
+    // Switch to Seen tab and batch-add both entries to practice.
+    fireEvent.click(screen.getByRole("button", { name: "见过" }));
+    fireEvent.click(screen.getByRole("button", { name: "批量管理" }));
+    fireEvent.click(screen.getByRole("button", { name: "全选本页" }));
+    expect(screen.getByText("已选 2 条")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "批量加入练习" }));
+
+    await waitFor(() => expect(asked("POST", "/api/expressions/batch-status")).toHaveLength(1));
+    expect(asked("POST", "/api/expressions/batch-status")[0].body).toEqual({ ids: [11, 12], status: "active" });
+    expect(server.entries.find((e) => e.id === 11)?.status).toBe("active");
+    expect(server.entries.find((e) => e.id === 12)?.status).toBe("active");
   });
 
   it("displays v4 honest stats summary with talk count and graduated count", async () => {

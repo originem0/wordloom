@@ -190,7 +190,17 @@ cardRoutes.post("/generate", async (c) => {
   const useAsync = c.req.query("async") === "1";
   if (useAsync) {
     const jobId = await createJob("cards", { words: normalized });
-    void runJob(jobId, async (signal) => jobSummary(await generateCardsPayload(normalized, jobId, signal)));
+    void runJob(jobId, async (signal) => {
+      const result = await generateCardsPayload(normalized, jobId, signal);
+      const existingIds = new Set((result.existing ?? []).map((card) => card.id));
+      const createdCount = result.success.filter((card) => !existingIds.has(card.id)).length;
+      const summary = jobSummary(result);
+      if (createdCount > 0) {
+        const deepBatchJobId = await startDeepBatch();
+        return { ...summary, deepBatchJobId };
+      }
+      return summary;
+    });
     return c.json({ jobId, status: "queued" }, 202);
   }
 
@@ -230,10 +240,10 @@ cardRoutes.post("/extract", async (c) => {
   }
 });
 
-async function generateDeep(id: number, jobId: string, signal: AbortSignal) {
+async function generateDeep(id: number, jobId: string, signal: AbortSignal, force = false) {
   const row = await db.select().from(cards).where(eq(cards.id, id)).get();
   if (!row) throw new Error("Card not found");
-  if (hasDeepData(toCard(row))) return;
+  if (!force && hasDeepData(toCard(row))) return;
   const deep = await generateDeepLayer(row.word, signal);
   if (!hasDeepData(deep)) throw new Error("Model returned an empty deep analysis");
   // The family's notes ride in the schemaAnalysis blob (no new DB column)
@@ -262,39 +272,13 @@ async function generateDeep(id: number, jobId: string, signal: AbortSignal) {
   });
 }
 
-async function deepJob(id: number, batchId?: string) {
-  const job = await claimJob("deep", "deep:" + id, { id }, batchId);
-  if (job.created) void runJob(job.id, async (signal) => { await generateDeep(id, job.id, signal); return { cardId: id }; });
+async function deepJob(id: number, batchId?: string, force = false) {
+  const job = await claimJob("deep", "deep:" + id, { id, ...(force ? { force: true } : {}) }, batchId);
+  if (job.created) void runJob(job.id, async (signal) => { await generateDeep(id, job.id, signal, force); return { cardId: id }; });
   return job.id;
 }
 
-async function waitJob(id: string, signal?: AbortSignal) {
-  for (;;) {
-    signal?.throwIfAborted();
-    const job = await db.select({ status: jobs.status, error: jobs.error }).from(jobs).where(eq(jobs.id, id)).get();
-    if (job?.status === "done") return;
-    if (!job || job.status === "failed" || job.status === "cancelled") throw new Error(job?.error ?? "Job stopped");
-    await delay(100, undefined, { signal });
-  }
-}
-
-cardRoutes.post("/:id/deep", async (c) => {
-  const id = Number(c.req.param("id"));
-  const row = await db.select().from(cards).where(eq(cards.id, id)).get();
-  if (!row) return c.json({ error: "Card not found", code: "NOT_FOUND" }, 404);
-  if (hasDeepData(toCard(row))) return c.json(toCard(row));
-  const jobId = await deepJob(id);
-  if (c.req.query("async") === "1") return c.json({ jobId }, 202);
-  try { await waitJob(jobId); } catch (err) {
-    const msg = err instanceof Error ? err.message : "Generation failed";
-    return c.json({ error: msg, code: msg === AI_BUSY ? "AI_BUSY" : "GENERATION_FAILED" }, msg === AI_BUSY ? 429 : 502);
-  }
-  const updated = await db.select().from(cards).where(eq(cards.id, id)).get();
-  return updated ? c.json(toCard(updated)) : c.json({ error: "Card removed", code: "NOT_FOUND" }, 404);
-});
-
-// The worker owns the batch. Closing the browser only stops observing it.
-cardRoutes.post("/deep-batch", async (c) => {
+async function startDeepBatch() {
   const batch = await claimJob("deep-batch", "deep-batch", {});
   if (batch.created) void runJob(batch.id, async (signal) => {
     const list = await missingDeep();
@@ -310,7 +294,39 @@ cardRoutes.post("/deep-batch", async (c) => {
     }
     return progress;
   });
-  return c.json({ jobId: batch.id }, 202);
+  return batch.id;
+}
+
+async function waitJob(id: string, signal?: AbortSignal) {
+  for (;;) {
+    signal?.throwIfAborted();
+    const job = await db.select({ status: jobs.status, error: jobs.error }).from(jobs).where(eq(jobs.id, id)).get();
+    if (job?.status === "done") return;
+    if (!job || job.status === "failed" || job.status === "cancelled") throw new Error(job?.error ?? "Job stopped");
+    await delay(100, undefined, { signal });
+  }
+}
+
+cardRoutes.post("/:id/deep", async (c) => {
+  const id = Number(c.req.param("id"));
+  const force = c.req.query("force") === "1";
+  const row = await db.select().from(cards).where(eq(cards.id, id)).get();
+  if (!row) return c.json({ error: "Card not found", code: "NOT_FOUND" }, 404);
+  if (!force && hasDeepData(toCard(row))) return c.json(toCard(row));
+  const jobId = await deepJob(id, undefined, force);
+  if (c.req.query("async") === "1") return c.json({ jobId }, 202);
+  try { await waitJob(jobId); } catch (err) {
+    const msg = err instanceof Error ? err.message : "Generation failed";
+    return c.json({ error: msg, code: msg === AI_BUSY ? "AI_BUSY" : "GENERATION_FAILED" }, msg === AI_BUSY ? 429 : 502);
+  }
+  const updated = await db.select().from(cards).where(eq(cards.id, id)).get();
+  return updated ? c.json(toCard(updated)) : c.json({ error: "Card removed", code: "NOT_FOUND" }, 404);
+});
+
+// The worker owns the batch. Closing the browser only stops observing it.
+cardRoutes.post("/deep-batch", async (c) => {
+  const jobId = await startDeepBatch();
+  return c.json({ jobId }, 202);
 });
 
 // GET / — list cards with optional search, CEFR filter, pagination

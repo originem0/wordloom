@@ -59,6 +59,11 @@ export const expressionPatchSchema = z.object({
   occurredAt: z.number().int().positive().optional(),
 });
 
+export const batchStatusRequestSchema = z.object({
+  ids: z.array(z.number().int().positive()).min(1).max(200),
+  status: z.enum(EXPRESSION_STATUSES),
+});
+
 const noteText = z.string().trim().min(1).max(EXPRESSION_LIMITS.note);
 const passageContent = z.object({
   body: noteText,

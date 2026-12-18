@@ -76,7 +76,7 @@ describe("with only the OpenAI-compatible side configured", () => {
   it.each([
     ["cardsModel", '[{"word":"signal","coreMeaning":"信号"}]'],
     ["deepModel", '{"schemaAnalysis":{"coreSchema":"path"},"familyComparison":[],"boundaryTests":[]}'],
-    ["utilityModel", "一只红色的风筝悬在安静的田野上。"],
+    ["utilityModel", '["vibrant","lingered","tranquil"]'],
   ])("probes the %s route with the stored key and base URL", async (target, reply) => {
     const fetchMock = upstream(chat(reply));
     const body = await run({ target, provider: "openai", model: "deepseek-chat" });

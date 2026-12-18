@@ -44,6 +44,11 @@ function geminiSlotDirectKeys(slot: RelaySlot, route: string): string[] {
   return [`${route}_model`, "cards_model", "general_model"];
 }
 
+function geminiSlotDirectFallbackKeys(slot: RelaySlot, route: string): string[] {
+  if (slot === "openai") return [`${route}_openai_fallback_model`, "cards_openai_fallback_model"];
+  return [`${route}_fallback_model`, "cards_fallback_model", "general_fallback_model"];
+}
+
 async function getClient(slot: RelaySlot = "gemini") {
   const { apiKey, baseUrl } = await getRelayConfig(slot);
   if (!apiKey)
@@ -242,6 +247,7 @@ export async function geminiJson(opts: JsonCall, slot: RelaySlot = "gemini"): Pr
   return runJsonCall({
     semaphore: geminiSemaphore,
     modelKeys: geminiSlotDirectKeys(slot, opts.route),
+    fallbackKeys: geminiSlotDirectFallbackKeys(slot, opts.route),
     defaultModel: "gemini-2.5-flash",
     label: opts.label,
     signal: opts.signal,
@@ -263,6 +269,7 @@ export async function geminiTextStream(opts: StreamCall, slot: RelaySlot = "gemi
   return runTextCall({
     semaphore: geminiSemaphore,
     modelKeys: geminiSlotDirectKeys(slot, opts.route),
+    fallbackKeys: geminiSlotDirectFallbackKeys(slot, opts.route),
     defaultModel: "gemini-2.5-flash",
     label: opts.label,
     signal: opts.signal,

@@ -198,16 +198,17 @@ describe("deep analysis timeout failover and mid-stream disconnects", () => {
     expect(result.familyComparison).toHaveLength(1);
   });
 
-  it("retries transient mid-stream terminated errors", async () => {
+  it("retries transient mid-stream terminated errors and 504/524 gateway timeouts", async () => {
     vi.useRealTimers();
     let calls = 0;
     const result = await retryWithBackoff(async () => {
       calls++;
       if (calls === 1) throw new TypeError("terminated");
+      if (calls === 2) throw new Error("HTTP 524");
       return "recovered";
     }, 3, 5);
     expect(result).toBe("recovered");
-    expect(calls).toBe(2);
+    expect(calls).toBe(3);
   });
 });
 

@@ -100,7 +100,7 @@ function Detail({ e, glossing, focusCue, unsavedRef, passageDirty, reload, onDel
 }) {
   const { t } = useI18n();
   const patch = usePatchExpression();
-  const annotate = useAnnotate();
+  const annotate = useAnnotate(e.id, e.focus || e.text);
   const remove = useDeleteExpression();
   const passage = useWritePassageNote();
   const [passageEditing, setPassageEditing] = useState(false);
@@ -148,8 +148,8 @@ function Detail({ e, glossing, focusCue, unsavedRef, passageDirty, reload, onDel
     e.aiIntent
       ? fill(e.aiIntent)
       : annotate.mutate(e.id, {
+          silentSuccess: true,
           onSuccess: (now) => (now.aiIntent ? fill(now.aiIntent) : toast.info(t("这次没有起草出来：可以再点一次，或者自己写一句", "No cue was drafted. Try again or write one yourself."))),
-          onError: (err) => toast.error(t(`没有起草成：${errorMessage(err)}`, `Could not draft a cue: ${errorMessage(err)}`)),
         });
 
   const intentBy: IntentBy =
@@ -370,10 +370,17 @@ function Detail({ e, glossing, focusCue, unsavedRef, passageDirty, reload, onDel
           <h4 className="expression-eyebrow">{t("补注", "Annotation")}<small>{t(" · AI 写的", " · Written by AI")}</small></h4>
         </header>
         {e.gloss?.trim() ? <div className="expression-gloss">{e.gloss.split(/\r?\n/).filter((line) => line.trim()).map((line, i) => <p key={i}>{line}</p>)}</div>
-          : glossing || annotate.isPending ? <p role="status" className="text-sm text-muted-foreground">{t("补注中…", "Annotating…")}</p>
-          : <Button size="sm" className="min-h-11" variant="outline" disabled={writing || focusChanged} onClick={() => annotate.mutate(e.id, {
-            onError: (err) => toast.error(t(`补注没有成功：${errorMessage(err)}`, `Annotation failed: ${errorMessage(err)}`)),
-          })}>{t("生成补注", "Generate annotation")}</Button>}
+          : glossing || annotate.isPending ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-3.5 animate-spin" />{t("补注中…", "Annotating…")}</p>
+          : <div className="space-y-2">
+            {annotate.isError && annotate.error && (
+              <p role="alert" className="text-xs text-destructive">
+                {t("上次补注失败：", "Last annotation failed: ")}{errorMessage(annotate.error)}
+              </p>
+            )}
+            <Button size="sm" className="min-h-11" variant="outline" disabled={writing || focusChanged} onClick={() => annotate.mutate(e.id)}>
+              {annotate.isError ? t("重试补注", "Retry annotation") : t("生成补注", "Generate annotation")}
+            </Button>
+          </div>}
       </section>
       <section className="expression-panel expression-practice" aria-label={t("回想与练习", "Recall and practice")}>
         <header className="expression-panel-header">

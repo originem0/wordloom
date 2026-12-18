@@ -168,17 +168,19 @@ describe("试一条: what it asks", () => {
     expect(await tryIds()).toEqual([dueNow.id]);
   });
 
-  it("returns full item details so the client can fold/unfold locally without server penalty", async () => {
+  it("returns scenario-first prompt and never falls back to raw English when cues are missing", async () => {
     const first = await active({ nextScene: SCENE, gloss: "softens busy" }, 7);
     const plain = await active({ text: "Fair enough.", focus: null, intent: null, aiIntent: "表示认可" }, 5);
+    const unannotated = await active({ text: "I put so much energy into preparing.", focus: null, intent: null, aiIntent: null, nextScene: null }, 3);
     const res = await req("/try");
     expect(res.headers.get("cache-control")).toBe("no-store");
     const { items } = (await res.json()) as TryResponse;
     expect(items).toEqual([
       {
         id: first.id,
-        prompt: INTENT,
+        prompt: SCENE,
         cue: "need",
+        scene: SCENE,
         intent: INTENT,
         aiIntent: null,
         text: first.text,
@@ -192,6 +194,7 @@ describe("试一条: what it asks", () => {
         id: plain.id,
         prompt: "表示认可",
         cue: "need",
+        scene: null,
         intent: "",
         aiIntent: "表示认可",
         text: "Fair enough.",
@@ -199,6 +202,20 @@ describe("试一条: what it asks", () => {
         gloss: null,
         level: 0,
         dueAt: plain.activeSince,
+        hasScene: false,
+      },
+      {
+        id: unannotated.id,
+        prompt: "",
+        cue: "none",
+        scene: null,
+        intent: "",
+        aiIntent: null,
+        text: "I put so much energy into preparing.",
+        focus: null,
+        gloss: null,
+        level: 0,
+        dueAt: unannotated.activeSince,
         hasScene: false,
       },
     ]);

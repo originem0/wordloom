@@ -12,9 +12,9 @@ import {
 import { useCards, useCard, useDeleteCard, useMissingDeep } from "@/client/hooks/useCards";
 import { useReadingPosition } from "@/client/hooks/useReadingPosition";
 import { useReadingStore, rememberReadingPosition } from "@/client/store/reading";
+import { useTaskStore } from "@/client/store/tasks";
 import { PaginationControls } from "@/client/components/ui/pagination-controls";
 import { useIsAdmin } from "@/client/hooks/useAuth";
-import { apiPost } from "@/client/lib/api";
 import { errorMessage, useI18n } from "@/client/lib/i18n";
 import { queryClient } from "@/client/lib/query-client";
 import { PrototypeWordCard } from "./PrototypeWordCard";
@@ -99,18 +99,16 @@ export function CardCollection({ searchInput }: CardCollectionProps) {
   const isAdmin = useIsAdmin();
   const missingDeep = useMissingDeep(isAdmin);
   const batch = missingDeep.data?.batch;
-  const [starting, setStarting] = useState(false);
-  const retryingDeep = starting || batch?.status === "queued" || batch?.status === "running";
-  const retryProgress = batch?.progress ?? { done: 0, total: missingDeep.data?.total ?? 0, fail: 0 };
-  const retryAllDeep = async () => {
-    setStarting(true);
-    try {
-      await apiPost("/api/cards/deep-batch", {});
-      await queryClient.invalidateQueries({ queryKey: ["cards", "missing-deep"] });
-    } catch (err) { toast.error(errorMessage(err)); }
-    finally { setStarting(false); }
+  const batchTask = useTaskStore((s) => s.tasks.find((t) => t.kind === "deep-batch" && t.status === "running"));
+  const retryingDeep = Boolean(batchTask) || batch?.status === "queued" || batch?.status === "running";
+  const retryProgress = batch?.progress ?? batchTask?.batchProgress ?? { done: 0, total: missingDeep.data?.total ?? 0, fail: 0 };
+  const retryAllDeep = () => {
+    useTaskStore.getState().submitDeepBatch();
   };
   useEffect(() => {
+    if ((batch?.status === "queued" || batch?.status === "running") && batch.id) {
+      useTaskStore.getState().attachDeepBatch(batch.id);
+    }
     if (batch?.status === "done") void queryClient.invalidateQueries({ queryKey: ["cards", "detail"] });
   }, [batch?.id, batch?.status]);
 

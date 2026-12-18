@@ -86,15 +86,35 @@ describe("TurnView v4", () => {
     expect(sent).toEqual([{ method: "POST", url: "/api/expressions/talk/turn/1/coach", body: {} }]);
   });
 
-  it("shows subtle spontaneous-use pills with advanced badge when expressions were used", () => {
+  it("shows subtle spontaneous-use pills distinguishing promoted, mastered, and logged", () => {
     show(turn({
       said: "It dawned on me yesterday.",
       usedExpressions: [
-        { id: 7, text: "It dawned on me that I was wrong.", focus: "dawned on", counted: true },
+        { id: 7, text: "It dawned on me that I was wrong.", focus: "dawned on", counted: true, promoted: true },
+        { id: 8, text: "Let's play it by ear.", focus: "play it by ear", counted: true, promoted: false },
+        { id: 9, text: "Break the ice.", focus: "break the ice", counted: true, promoted: true, graduated: true },
       ],
     }));
     expect(screen.getByText(/自然用出：dawned on/)).toBeInTheDocument();
-    expect(screen.getByText(/已推进/)).toBeInTheDocument();
+    expect(screen.getByText(/· 已推进/)).toBeInTheDocument();
+    expect(screen.getByText(/· 已记录/)).toBeInTheDocument();
+    expect(screen.getByText(/· 已掌握/)).toBeInTheDocument();
+  });
+
+  it("omits raw English turn text from intent when saving from breakdown so recall cues stay clean", async () => {
+    show(turn({
+      said: "I very like this movie.",
+      coached: true,
+      rewrites: [{ from: "I very like", to: "I really like", why: "very does not modify verbs" }],
+    }));
+    answers.push({ status: 201, body: { id: 15 } });
+    fireEvent.click(screen.getByRole("button", { name: "收并练" }));
+    expect(await screen.findByText("已收并加入练习")).toBeInTheDocument();
+    expect(sent[0].body).toEqual({
+      text: "I really like",
+      status: "active",
+      found: { need: "I very like this movie.", attempt: "I very like" },
+    });
   });
 
   it("captures suggestions with 收下 (seen) or 收并练 (active + intent)", async () => {

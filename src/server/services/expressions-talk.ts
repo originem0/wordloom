@@ -3,7 +3,7 @@ import { db, readSnapshot } from "../db/index.js";
 import { encounters, expressions, settings, talkReceipts, talkThreads, talkTurns } from "../db/schema.js";
 import { failureReason } from "./ai-shared.js";
 import { coachTurn, replyConversation, reviewConversation } from "./expressions-ai.js";
-import { loadLibrary, type Entry } from "./expressions-view.js";
+import { didRowPromote, loadEntry, loadLibrary, type Entry } from "./expressions-view.js";
 import {
   EXPRESSION_LIMITS,
   LEARNING_MEMO_SETTING_KEY,
@@ -39,6 +39,133 @@ const MAX_REWRITES = 2;
 const MAX_FRESH = 2;
 const MAX_REVIEW_GAPS = 3;
 const MAX_REVIEW_TAKEAWAYS = 3;
+const MAX_REVIEW_TURNS = 24;
+const MAX_REVIEW_CHARS = 16_000;
+const MAX_REVIEW_FIELD_CHARS = 1_200;
+
+// Common English irregular verb families: any form in a family matches any other,
+// so expressions saved in past tense ("took it for granted", "brought up") still
+// match base/progressive/participle uses in conversation, and vice versa.
+const IRREGULAR_FAMILIES: readonly (readonly string[])[] = [
+  ["be", "am", "is", "are", "was", "were", "been", "being"],
+  ["have", "has", "had", "having"],
+  ["do", "does", "did", "done", "doing"],
+  ["go", "goes", "went", "gone", "going"],
+  ["get", "gets", "got", "gotten", "getting"],
+  ["make", "makes", "made", "making"],
+  ["take", "takes", "took", "taken", "taking"],
+  ["come", "comes", "came", "coming"],
+  ["see", "sees", "saw", "seen", "seeing"],
+  ["know", "knows", "knew", "known", "knowing"],
+  ["give", "gives", "gave", "given", "giving"],
+  ["find", "finds", "found", "finding"],
+  ["think", "thinks", "thought", "thinking"],
+  ["tell", "tells", "told", "telling"],
+  ["become", "becomes", "became", "becoming"],
+  ["show", "shows", "showed", "shown", "showing"],
+  ["leave", "leaves", "left", "leaving"],
+  ["feel", "feels", "felt", "feeling"],
+  ["put", "puts", "putting"],
+  ["bring", "brings", "brought", "bringing"],
+  ["begin", "begins", "began", "begun", "beginning"],
+  ["keep", "keeps", "kept", "keeping"],
+  ["hold", "holds", "held", "holding"],
+  ["write", "writes", "wrote", "written", "writing"],
+  ["stand", "stands", "stood", "standing"],
+  ["hear", "hears", "heard", "hearing"],
+  ["let", "lets", "letting"],
+  ["mean", "means", "meant", "meaning"],
+  ["set", "sets", "setting"],
+  ["meet", "meets", "met", "meeting"],
+  ["run", "runs", "ran", "running"],
+  ["pay", "pays", "paid", "paying"],
+  ["sit", "sits", "sat", "sitting"],
+  ["speak", "speaks", "spoke", "spoken", "speaking"],
+  ["lie", "lies", "lay", "lain", "lying"],
+  ["lead", "leads", "led", "leading"],
+  ["read", "reads", "reading"],
+  ["grow", "grows", "grew", "grown", "growing"],
+  ["lose", "loses", "lost", "losing"],
+  ["fall", "falls", "fell", "fallen", "falling"],
+  ["send", "sends", "sent", "sending"],
+  ["build", "builds", "built", "building"],
+  ["understand", "understands", "understood", "understanding"],
+  ["draw", "draws", "drew", "drawn", "drawing"],
+  ["break", "breaks", "broke", "broken", "breaking"],
+  ["spend", "spends", "spent", "spending"],
+  ["cut", "cuts", "cutting"],
+  ["rise", "rises", "rose", "risen", "rising"],
+  ["drive", "drives", "drove", "driven", "driving"],
+  ["buy", "buys", "bought", "buying"],
+  ["wear", "wears", "wore", "worn", "wearing"],
+  ["choose", "chooses", "chose", "chosen", "choosing"],
+  ["catch", "catches", "caught", "catching"],
+  ["deal", "deals", "dealt", "dealing"],
+  ["win", "wins", "won", "winning"],
+  ["forget", "forgets", "forgot", "forgotten", "forgetting"],
+  ["hang", "hangs", "hung", "hanging"],
+  ["hit", "hits", "hitting"],
+  ["hurt", "hurts", "hurting"],
+  ["lay", "lays", "laid", "laying"],
+  ["lend", "lends", "lent", "lending"],
+  ["shake", "shakes", "shook", "shaken", "shaking"],
+  ["shoot", "shoots", "shot", "shooting"],
+  ["shut", "shuts", "shutting"],
+  ["sink", "sinks", "sank", "sunk", "sinking"],
+  ["sleep", "sleeps", "slept", "sleeping"],
+  ["slide", "slides", "slid", "sliding"],
+  ["split", "splits", "splitting"],
+  ["spread", "spreads", "spreading"],
+  ["stick", "sticks", "stuck", "sticking"],
+  ["strike", "strikes", "struck", "stricken", "striking"],
+  ["swear", "swears", "swore", "sworn", "swearing"],
+  ["sweep", "sweeps", "swept", "sweeping"],
+  ["swing", "swings", "swung", "swinging"],
+  ["teach", "teaches", "taught", "teaching"],
+  ["tear", "tears", "tore", "torn", "tearing"],
+  ["throw", "throws", "threw", "thrown", "throwing"],
+  ["wake", "wakes", "woke", "woken", "waking"],
+  ["bend", "bends", "bent", "bending"],
+  ["bite", "bites", "bit", "bitten", "biting"],
+  ["blow", "blows", "blew", "blown", "blowing"],
+  ["burn", "burns", "burnt", "burned", "burning"],
+  ["dig", "digs", "dug", "digging"],
+  ["drink", "drinks", "drank", "drunk", "drinking"],
+  ["eat", "eats", "ate", "eaten", "eating"],
+  ["feed", "feeds", "fed", "feeding"],
+  ["fight", "fights", "fought", "fighting"],
+  ["fly", "flies", "flew", "flown", "flying"],
+  ["forbid", "forbids", "forbade", "forbidden", "forbidding"],
+  ["freeze", "freezes", "froze", "frozen", "freezing"],
+  ["hide", "hides", "hid", "hidden", "hiding"],
+  ["ring", "rings", "rang", "rung", "ringing"],
+  ["sell", "sells", "sold", "selling"],
+  ["shine", "shines", "shone", "shining"],
+  ["shrink", "shrinks", "shrank", "shrunk", "shrinking"],
+  ["sing", "sings", "sang", "sung", "singing"],
+  ["steal", "steals", "stole", "stolen", "stealing"],
+  ["swim", "swims", "swam", "swum", "swimming"],
+  ["withdraw", "withdraws", "withdrew", "withdrawn", "withdrawing"],
+];
+
+const IRREGULAR_MAP = new Map<string, readonly string[]>();
+for (const family of IRREGULAR_FAMILIES) {
+  for (const form of family) {
+    if (!IRREGULAR_MAP.has(form)) IRREGULAR_MAP.set(form, family);
+  }
+}
+
+const OBJECT_PLACEHOLDERS = new Set(["something", "someone", "somebody", "sth", "sb"]);
+const POSSESSIVE_SLOTS = new Set(["one's", "one’s", "someone's", "someone’s", "somebody's", "somebody’s", "my", "your", "his", "her", "their", "our"]);
+const REFLEXIVE_SLOTS = new Set(["oneself", "myself", "yourself", "himself", "herself", "itself", "ourselves", "themselves"]);
+const SEPARABLE_NP_PARTICLES = new Set(["up", "down", "out", "off", "away", "back", "over", "aside", "apart"]);
+const SEPARABLE_PRONOUN_PARTICLES = new Set(["in", "on", "through", "around", "along", "about"]);
+const SHORT_WORD = "[\\p{Script=Latin}\\p{N}'‘’-]+";
+const OBJECT_PRONOUN = "(?:it|them|this|that|him|her|me|us|you)";
+const SHORT_NP = `(?:${SHORT_WORD}(?:\\s+${SHORT_WORD}){0,2})`;
+const SHORT_2WORD_NP = `(?:${SHORT_WORD}(?:\\s+${SHORT_WORD})?)`;
+const POSSESSIVE_PATTERN = "(?:my|your|his|her|its|our|their|[\\p{Script=Latin}]+['‘’]s?)";
+const REFLEXIVE_PATTERN = "(?:myself|yourself|himself|herself|itself|ourselves|yourselves|themselves|oneself)";
 
 const sentences = (s: string) =>
   [...new Intl.Segmenter("en", { granularity: "sentence" }).segment(s)].map((x) => x.segment.trim());
@@ -56,27 +183,66 @@ function quote(phrase: string, texts: string[]): Pick<Suggestion, "text" | "focu
   return null;
 }
 
-/** Builds a pattern for a single English word allowing simple regular inflections. */
+/** Builds a pattern for a single English word allowing irregular and regular inflections. */
 function wordInflectionPattern(word: string): string {
+  const lower = word.toLowerCase();
+  const irregular = IRREGULAR_MAP.get(lower);
+  if (irregular) {
+    return `(?:${irregular.map(phrasePattern).join("|")})`;
+  }
   const esc = phrasePattern(word);
   if (!/^[\p{Script=Latin}]{3,}$/u.test(word)) return esc;
   const variants = [`${esc}(?:s|es|ed|d|ing)?`];
-  if (word.endsWith("e") && word.length >= 4) {
+  if (lower.endsWith("e") && lower.length >= 4) {
     variants.push(`${phrasePattern(word.slice(0, -1))}ing`);
-  } else if (word.endsWith("y") && word.length >= 4 && !/[aeiou]y$/i.test(word)) {
+  } else if (lower.endsWith("y") && lower.length >= 4 && !/[aeiou]y$/i.test(lower)) {
     variants.push(`${phrasePattern(word.slice(0, -1))}(?:ies|ied)`);
+  } else if (/[aeiou][^aeiouwxy]$/i.test(lower)) {
+    // Doubled final consonant (stopped/stopping, dropped/dropping, planned/planning).
+    variants.push(`${esc}${phrasePattern(word.slice(-1))}(?:ed|ing)`);
+  }
+  // If the saved form is already regular past/gerund (e.g. "dawned", "brushed"),
+  // also allow matching its base and sibling inflections.
+  if (lower.endsWith("ed") && lower.length >= 5) {
+    const stem = phrasePattern(word.slice(0, -2));
+    variants.push(`${stem}(?:s|es|e|ed|ing)?`);
+  } else if (lower.endsWith("ing") && lower.length >= 6) {
+    const stem = phrasePattern(word.slice(0, -3));
+    variants.push(`${stem}(?:s|es|e|ed|d)?`);
   }
   return variants.length > 1 ? `(?:${variants.join("|")})` : variants[0];
+}
+
+function tokenPattern(word: string, index: number, total: number): string {
+  const lower = word.toLowerCase();
+  if (OBJECT_PLACEHOLDERS.has(lower)) return SHORT_NP;
+  // Interior "it" in a 3+ word idiom (e.g. "take it for granted", "brush it off")
+  // accepts a short object slot ("take this for granted", "brush the comment off").
+  if (lower === "it" && index > 0 && index < total - 1 && total >= 3) return SHORT_NP;
+  if (index > 0 && POSSESSIVE_SLOTS.has(lower)) return POSSESSIVE_PATTERN;
+  if (index > 0 && REFLEXIVE_SLOTS.has(lower)) return REFLEXIVE_PATTERN;
+  if (index === 0) return wordInflectionPattern(word);
+  // Also inflect known irregular verbs that appear after an introductory word (e.g. "it dawned on me").
+  if (IRREGULAR_MAP.has(lower)) return wordInflectionPattern(word);
+  return phrasePattern(word);
 }
 
 function targetMatcher(raw: string): RegExp | null {
   const target = raw.trim().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
   if (!target || target.length < 2 || !/\p{Script=Latin}/u.test(target)) return null;
   const parts = target.split(/\s+/);
-  const body =
-    parts.length === 1
-      ? wordInflectionPattern(parts[0])
-      : `${wordInflectionPattern(parts[0])}\\s+${phrasePattern(parts.slice(1).join(" "))}`;
+  let body: string;
+  if (parts.length === 1) {
+    body = wordInflectionPattern(parts[0]);
+  } else if (parts.length === 2 && SEPARABLE_NP_PARTICLES.has(parts[1].toLowerCase())) {
+    // Separable phrasal verb ("bring up" -> "brought it up", "put the meeting off").
+    body = `${wordInflectionPattern(parts[0])}\\s+(?:${SHORT_2WORD_NP}\\s+)?${phrasePattern(parts[1])}`;
+  } else if (parts.length === 2 && SEPARABLE_PRONOUN_PARTICLES.has(parts[1].toLowerCase())) {
+    // Prepositional/pronoun-separable verb ("hand in" -> "hand it in", without matching "got a coffee in").
+    body = `${wordInflectionPattern(parts[0])}\\s+(?:${OBJECT_PRONOUN}\\s+)?${phrasePattern(parts[1])}`;
+  } else {
+    body = parts.map((p, i) => tokenPattern(p, i, parts.length)).join("\\s+");
+  }
   return new RegExp(`(?<![\\p{Script=Latin}\\p{N}])${body}(?![\\p{Script=Latin}\\p{N}])`, "iu");
 }
 
@@ -346,6 +512,8 @@ async function talkOnce(
       text: d.entry.row.text,
       focus: d.entry.row.focus,
       counted: d.counted,
+      promoted: false,
+      graduated: false,
     }));
 
     const notes: TalkNotes = {
@@ -355,7 +523,7 @@ async function talkOnce(
       fresh: [],
       usedExpressions,
     };
-    const turnRow = await tx
+    let turnRow = await tx
       .insert(talkTurns)
       .values({ thread, messageId: q.messageId, said: q.said, reply, notes: JSON.stringify(notes), createdAt: now })
       .returning()
@@ -363,18 +531,44 @@ async function talkOnce(
 
     const countedUses = liveDetected.filter((d) => d.counted);
     if (countedUses.length > 0) {
-      await tx.insert(encounters).values(
-        countedUses.map((d) => ({
-          expressionId: d.entry.row.id,
-          targetVersion: liveMap.get(d.entry.row.id)!.targetVersion,
-          kind: "used",
-          text: q.said,
-          sourceType: "chat",
-          sourceLocator: `talk:${turnRow.id}`,
-          outcome: "pass",
-          createdAt: now,
-        })),
-      );
+      const inserted = await tx
+        .insert(encounters)
+        .values(
+          countedUses.map((d) => ({
+            expressionId: d.entry.row.id,
+            targetVersion: liveMap.get(d.entry.row.id)!.targetVersion,
+            kind: "used",
+            text: q.said,
+            sourceType: "chat",
+            sourceLocator: `talk:${turnRow.id}`,
+            outcome: "pass",
+            createdAt: now,
+          })),
+        )
+        .returning({ id: encounters.id, expressionId: encounters.expressionId });
+
+      const outcomeByExpr = new Map<number, { promoted: boolean; graduated: boolean }>();
+      for (const enc of inserted) {
+        if (enc.expressionId == null) continue;
+        const reloaded = await loadEntry(enc.expressionId, tx);
+        const promoted = reloaded ? didRowPromote(reloaded, enc.id) : false;
+        outcomeByExpr.set(enc.expressionId, {
+          promoted,
+          graduated: promoted && Boolean(reloaded?.folded.graduated),
+        });
+      }
+
+      const enriched: TalkUsedExpression[] = usedExpressions.map((u) => {
+        const meta = outcomeByExpr.get(u.id);
+        return meta ? { ...u, promoted: meta.promoted, graduated: meta.graduated } : u;
+      });
+      notes.usedExpressions = enriched;
+      turnRow = (await tx
+        .update(talkTurns)
+        .set({ notes: JSON.stringify(notes) })
+        .where(eq(talkTurns.id, turnRow.id))
+        .returning()
+        .get()) ?? turnRow;
     }
     return turnRow;
   });
@@ -505,6 +699,30 @@ export async function updateThreadFocus(
   return buildFocusExpressions(cleanIds, turns);
 }
 
+/** Bounds long conversations for end-of-thread review so 20+ turn chats stay inside timeout & context budgets. */
+export function selectReviewTurns(rows: Pick<TurnRow, "said" | "reply">[]): { said: string; reply: string }[] {
+  const trimField = (s: string) => (s.length > MAX_REVIEW_FIELD_CHARS ? `${s.slice(0, MAX_REVIEW_FIELD_CHARS - 1)}…` : s);
+  const formatted = rows.map((r) => ({ said: trimField(r.said), reply: trimField(r.reply) }));
+  const charCost = (t: { said: string; reply: string }) => t.said.length + t.reply.length;
+  const totalChars = formatted.reduce((sum, t) => sum + charCost(t), 0);
+  if (formatted.length <= MAX_REVIEW_TURNS && totalChars <= MAX_REVIEW_CHARS) return formatted;
+
+  // Keep the opening 2 turns for topic framing plus as many most-recent turns as fit.
+  const head = formatted.slice(0, Math.min(2, formatted.length));
+  const rest = formatted.slice(head.length);
+  let used = head.reduce((sum, t) => sum + charCost(t), 0);
+  const tail: { said: string; reply: string }[] = [];
+  for (let i = rest.length - 1; i >= 0; i--) {
+    if (head.length + tail.length >= MAX_REVIEW_TURNS) break;
+    const cost = charCost(rest[i]);
+    if (tail.length > 0 && used + cost > MAX_REVIEW_CHARS) break;
+    tail.push(rest[i]);
+    used += cost;
+  }
+  tail.reverse();
+  return [...head, ...tail];
+}
+
 /** End-of-thread review extracting expression gaps, takeaways, and a suggested learning memo. */
 export async function reviewThread(
   threadId: number,
@@ -545,7 +763,7 @@ export async function reviewThread(
   try {
     out = await reviewConversation(
       {
-        turns: rows.map((r) => ({ said: r.said, reply: r.reply })),
+        turns: selectReviewTurns(rows),
         focusExpressions: focusExpressions.length ? focusExpressions : undefined,
         usedExpressions: usedTargets.size ? [...usedTargets] : undefined,
         learningMemo,

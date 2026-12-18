@@ -1,6 +1,6 @@
 import { Hono, type Context } from "hono";
 import { streamSSE } from "hono/streaming";
-import { and, asc, desc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { db, readSnapshot } from "../db/index.js";
 import { encounters, expressionPassageNotes, expressions } from "../db/schema.js";
 import { failureReason } from "../services/ai-shared.js";
@@ -26,11 +26,12 @@ import {
   recordAttempt,
   sceneOf,
   stats,
-  tryItems,
+  tryBatch,
 } from "../services/expressions-try.js";
 import { currentState, loadEntry, loadLibrary, toDetail, toDuplicate, toSummary } from "../services/expressions-view.js";
 import {
   attemptRequestSchema,
+  batchStatusRequestSchema,
   captureRequestSchema,
   encounterRequestSchema,
   expressionPatchSchema,
@@ -42,6 +43,7 @@ import {
   talkRequestSchema,
 } from "../../shared/validation.js";
 import type {
+  BatchStatusResponse,
   CaptureRequest,
   DuplicateResponse,
   EncounterSource,
@@ -102,6 +104,12 @@ const metRow = (
   createdAt: now,
 });
 
+// Tracks background annotations fired by capture/activation so clients
+// attaching via POST /:id/annotate?join=1 wait on the same model call instead
+// of duplicating it, while direct manual retries (POST /:id/annotate without
+// join=1) always run cleanly even if an earlier background call hung.
+const backgroundAnnotations = new Map<number, Promise<void>>();
+
 /** Fills whichever of gloss, ai_intent and next_scene are still empty. */
 async function annotateEntry(id: number): Promise<void> {
   const row = await db.select().from(expressions).where(eq(expressions.id, id)).get();
@@ -118,8 +126,35 @@ async function annotateEntry(id: number): Promise<void> {
     .where(and(eq(expressions.id, id), eq(expressions.targetVersion, row.targetVersion)));
 }
 
+function startBackgroundAnnotate(id: number): Promise<void> {
+  const existing = backgroundAnnotations.get(id);
+  if (existing) return existing;
+  const work = annotateEntry(id).finally(() => {
+    if (backgroundAnnotations.get(id) === work) backgroundAnnotations.delete(id);
+  });
+  backgroundAnnotations.set(id, work);
+  return work;
+}
+
 const annotateFailed = (id: number, err: unknown) =>
   console.warn(`[expressions] annotate #${id} failed: ${failureReason(err)}`);
+
+/** Fire-and-forget background annotation for newly activated entries so
+ *  practice scenes are ready before the user opens Practice. Runs sequentially
+ *  on a small cap to avoid flooding slow relays during batch activation. */
+function kickOffBackgroundAnnotate(ids: number[]) {
+  const batch = ids.slice(0, 5);
+  if (!batch.length) return;
+  void (async () => {
+    for (const id of batch) {
+      try {
+        await startBackgroundAnnotate(id);
+      } catch (err) {
+        annotateFailed(id, err);
+      }
+    }
+  })();
+}
 
 // GET / — every entry, newest first
 expressionRoutes.get("/", async (c) => {
@@ -180,8 +215,50 @@ expressionRoutes.post("/", async (c) => {
   const id = result.id!;
   const detail = await detailOf(id);
   // Not awaited, and not a job: a job row would keep the sentence as its input.
-  void annotateEntry(id).catch((err) => annotateFailed(id, err));
+  void startBackgroundAnnotate(id).catch((err) => annotateFailed(id, err));
   return c.json(detail, 201);
+});
+
+// POST /batch-status — move multiple entries between seen / active / retired in one transaction
+expressionRoutes.post("/batch-status", async (c) => {
+  const parsed = batchStatusRequestSchema.safeParse(await c.req.json());
+  if (!parsed.success) return invalid(c);
+  const uniqueIds = [...new Set(parsed.data.ids)];
+  const { status } = parsed.data;
+  const now = Date.now();
+  const { changedIds, needAnnotate } = await db.transaction(async (tx) => {
+    const rows = await tx.select().from(expressions).where(inArray(expressions.id, uniqueIds)).all();
+    const updated: number[] = [];
+    const missing: number[] = [];
+    for (const row of rows) {
+      if (row.status === status) continue;
+      const activeSince = status === "active" ? now : null;
+      const set: Partial<typeof expressions.$inferInsert> = {
+        status,
+        activeSince,
+        updatedAt: Math.max(now, row.updatedAt + 1),
+        ...(status !== "active" ? { snoozedUntil: null } : {}),
+        learningHistory: [
+          ...(row.learningHistory ?? [{ ...currentState(row), estimated: true }]),
+          {
+            at: now,
+            status,
+            activeSince,
+            focus: row.focus,
+            version: row.targetVersion,
+          },
+        ],
+      };
+      await tx.update(expressions).set(set).where(eq(expressions.id, row.id));
+      updated.push(row.id);
+      if (status === "active" && (row.gloss == null || row.aiIntent == null || row.nextScene == null)) {
+        missing.push(row.id);
+      }
+    }
+    return { changedIds: updated, needAnnotate: missing };
+  });
+  kickOffBackgroundAnnotate(needAnnotate);
+  return c.json({ updated: changedIds.length, ids: changedIds } satisfies BatchStatusResponse);
 });
 
 // GET /:id — one entry with its timeline
@@ -196,11 +273,11 @@ expressionRoutes.patch("/:id{[0-9]+}", async (c) => {
   const parsed = expressionPatchSchema.safeParse(await c.req.json());
   if (!parsed.success) return invalid(c);
   const patch = parsed.data;
-  return db.transaction(async (tx) => {
+  const outcome = await db.transaction(async (tx) => {
     const row = await tx.select().from(expressions).where(eq(expressions.id, id)).get();
-    if (!row) return notFound(c);
+    if (!row) return { kind: "not_found" as const };
     if (patch.expectedUpdatedAt != null && row.updatedAt !== patch.expectedUpdatedAt) {
-      return c.json({ error: "Entry changed. Reopen it before saving.", code: "EDIT_CONFLICT" }, 409);
+      return { kind: "conflict" as const };
     }
     const now = Date.now();
     const set: Partial<typeof expressions.$inferInsert> = { updatedAt: Math.max(now, row.updatedAt + 1) };
@@ -214,7 +291,7 @@ expressionRoutes.patch("/:id{[0-9]+}", async (c) => {
       patch.focusRange &&
       (!focus || patch.focusRange.end > row.text.length || row.text.slice(start!, patch.focusRange.end) !== focus)
     ) {
-      return invalid(c);
+      return { kind: "invalid" as const };
     }
     const changed = focus !== row.focus || start !== row.focusStart;
     if (changed) {
@@ -233,6 +310,7 @@ expressionRoutes.patch("/:id{[0-9]+}", async (c) => {
       set.intentBy = set.intent ? (patch.intentBy ?? "self") : null;
     }
     const status = patch.status ?? row.status;
+    const activatedNow = status === "active" && row.status !== "active";
     if (changed || status !== row.status) {
       set.status = status;
       set.activeSince = status === "active" ? now : null;
@@ -253,8 +331,18 @@ expressionRoutes.patch("/:id{[0-9]+}", async (c) => {
       const met = await firstMet(id, tx);
       if (met) await tx.update(encounters).set({ occurredAt: patch.occurredAt }).where(eq(encounters.id, met.id));
     }
-    return c.json(await toDetail((await loadEntry(id, tx))!, tx));
+    const needsAnnotate =
+      (activatedNow || (changed && status === "active")) &&
+      (changed || row.gloss == null || row.aiIntent == null || row.nextScene == null);
+    return { kind: "ok" as const, detail: await toDetail((await loadEntry(id, tx))!, tx), needsAnnotate };
   });
+  if (outcome.kind === "not_found") return notFound(c);
+  if (outcome.kind === "conflict") {
+    return c.json({ error: "Entry changed. Reopen it before saving.", code: "EDIT_CONFLICT" }, 409);
+  }
+  if (outcome.kind === "invalid") return invalid(c);
+  if (outcome.needsAnnotate) kickOffBackgroundAnnotate([id]);
+  return c.json(outcome.detail);
 });
 
 const sameContent = (a: PassageNoteContent | null, b: PassageNoteContent | null) =>
@@ -318,14 +406,18 @@ expressionRoutes.post("/:id{[0-9]+}/encounters", async (c) => {
   return c.json(await detailOf(id), 201);
 });
 
-// POST /:id/annotate — the retry for an entry whose annotation never arrived
+// POST /:id/annotate — the retry for an entry whose annotation never arrived.
+// With ?join=1 (used right after capture to track the background annotation),
+// waits on the already-running background call rather than starting a second one.
 expressionRoutes.post("/:id{[0-9]+}/annotate", async (c) => {
   const id = Number(c.req.param("id"));
+  const join = c.req.query("join") === "1";
   try {
-    await annotateEntry(id);
+    const existing = join ? backgroundAnnotations.get(id) : undefined;
+    await (existing ?? annotateEntry(id));
   } catch (err) {
     annotateFailed(id, err);
-    return c.json({ error: "Annotation failed", code: "ANNOTATE_FAILED" }, 502);
+    return c.json({ error: "Annotation failed", code: "ANNOTATE_FAILED", reason: failureReason(err) }, 502);
   }
   const detail = await detailOf(id);
   return detail ? c.json(detail) : notFound(c);
@@ -342,7 +434,7 @@ expressionRoutes.get("/:id{[0-9]+}/scene", async (c) => {
 // GET /try?exclude=1,2 — what to ask now. Ids are all the query string holds.
 expressionRoutes.get("/try", async (c) => {
   const exclude = new Set((c.req.query("exclude") ?? "").split(",").map(Number));
-  return c.json({ items: tryItems(await loadLibrary(db, true), Date.now(), exclude) } satisfies TryResponse);
+  return c.json(tryBatch(await loadLibrary(db, true), Date.now(), exclude) satisfies TryResponse);
 });
 
 /** The attempt row as it stands now, in the shape all three routes answer with. */

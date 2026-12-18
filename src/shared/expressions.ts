@@ -4,6 +4,7 @@
 //
 //   GET    /                                ExpressionListResponse
 //   POST   /                                CaptureRequest   → 201 ExpressionDetail | 409 DuplicateResponse
+//   POST   /batch-status                    BatchStatusRequest → BatchStatusResponse
 //   GET    /:id                             ExpressionDetail
 //   PATCH  /:id                             ExpressionPatch  → ExpressionDetail
 //   PATCH  /:id/passage-notes               PassageNoteChange → ExpressionDetail
@@ -87,7 +88,7 @@ export interface ExpressionSummary {
   occurredAt: number | null;
   createdAt: number;
   updatedAt: number;
-  /** Spacing level (0..4). Four independent productions graduate the entry. */
+  /** Spacing level (0..4). Four independent productions (0d, +1d, +3d, +7d) graduate the entry. */
   level: number;
   /** Next due timestamp (ms), or null if not active / already graduated. */
   dueAt: number | null;
@@ -220,6 +221,16 @@ export interface ExpressionPatch {
   occurredAt?: number;
 }
 
+export interface BatchStatusRequest {
+  ids: number[];
+  status: ExpressionStatus;
+}
+
+export interface BatchStatusResponse {
+  updated: number;
+  ids: number[];
+}
+
 export interface DuplicateResponse {
   error: string;
   code: "DUPLICATE";
@@ -231,9 +242,11 @@ export interface DuplicateResponse {
 export interface TryItem {
   targetVersion?: number;
   id: number;
-  /** Best available prompt for recall (intent, aiIntent, or cached scene). */
+  /** Best available non-English recall prompt (scene, intent, or aiIntent). Empty when unannotated. */
   prompt: string;
   cue: "none" | "need";
+  /** 2–3 sentence Chinese everyday scenario generated for recall, when available. */
+  scene?: string | null;
   intent: string;
   aiIntent: string | null;
   /** Full target details so the client can fold/unfold locally without server penalty. */
@@ -247,6 +260,8 @@ export interface TryItem {
 
 export interface TryResponse {
   items: TryItem[];
+  /** Total active, non-graduated entries currently due (excluding any `exclude` ids). */
+  totalDue?: number;
 }
 
 export interface SceneResponse {
@@ -339,7 +354,12 @@ export interface TalkUsedExpression {
   id: number;
   text: string;
   focus: string | null;
+  /** True when the usage was spontaneous (not echoed from the partner's immediately preceding reply). */
   counted: boolean;
+  /** True when this turn actually advanced the expression's spacing level (due & not yet graduated). */
+  promoted?: boolean;
+  /** True when this turn graduated the expression to mastered (level 4). */
+  graduated?: boolean;
 }
 
 /** Active focus target displayed in the conversation header. */

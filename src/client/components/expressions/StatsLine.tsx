@@ -27,7 +27,7 @@ export function StatsLine() {
       </p>
       <details className="reading-help">
         <summary>{t("复习间隔怎么推进", "How spacing advances")}</summary>
-        <p>{t("不看参考答案独立写出，或在对谈里自发用出，即推进复习间隔（1 / 3 / 7 / 21 天）；翻看笔记或先看答案跟写不惩罚。", "Writing independently without peeking, or using an expression spontaneously in conversation, advances its interval (1 / 3 / 7 / 21 days). Reading notes or peeking first carries no penalty.")}</p>
+        <p>{t("不看参考答案独立写出，或在对谈里自发用出，即推进复习间隔（第 0→1→2→3→4 阶，间隔 1 / 3 / 7 天，满 4 次自动毕业退出练习队列）；翻看笔记或先看答案跟写不惩罚。", "Writing independently without peeking, or using an expression spontaneously in conversation, advances its level (0→1→2→3→4 at +1 / +3 / +7 days; 4 spaced passes automatically graduate it out of the practice queue). Reading notes or peeking first carries no penalty.")}</p>
       </details>
     </div>
   );

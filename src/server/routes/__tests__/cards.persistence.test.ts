@@ -122,7 +122,7 @@ describe("POST /api/cards/:id/deep persistence", () => {
     expect(mockDeep).toHaveBeenCalledTimes(1);
   });
 
-  it("does not call the model again once a deep layer is stored", async () => {
+  it("does not call the model again once a deep layer is stored, unless force=1 is passed", async () => {
     mockDeep.mockResolvedValue(DEEP);
     const card = await seedCard("clog");
 
@@ -130,6 +130,16 @@ describe("POST /api/cards/:id/deep persistence", () => {
     const again = await postDeep(card.id);
     expect(again.status).toBe(200);
     expect(mockDeep).toHaveBeenCalledTimes(1);
+
+    mockDeep.mockResolvedValue({
+      ...DEEP,
+      schemaAnalysis: { ...DEEP.schemaAnalysis, coreSvg: '<svg viewBox="0 0 240 160"><circle cx="120" cy="80" r="30"/></svg>' },
+    });
+    const forced = await postDeep(card.id, "?force=1");
+    expect(forced.status).toBe(200);
+    expect(mockDeep).toHaveBeenCalledTimes(2);
+    const forcedBody = (await forced.json()) as { schemaAnalysis: { coreSvg?: string } };
+    expect(forcedBody.schemaAnalysis.coreSvg).toContain("<svg");
   });
 
   it("shares one durable job between simultaneous requests", async () => {

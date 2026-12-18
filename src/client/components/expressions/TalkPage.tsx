@@ -691,7 +691,7 @@ function TalkInner() {
   }, [thread, current]);
   const refused = list.error instanceof ApiError && list.error.code === "AUTH_NOT_CONFIGURED";
   const activeExpressions = useMemo(
-    () => (expressionsQuery.data?.expressions ?? []).filter((e) => e.status === "active"),
+    () => (expressionsQuery.data?.expressions ?? []).filter((e) => e.status === "active" && !e.graduated),
     [expressionsQuery.data],
   );
   const savedMemo = settingsQuery.data?.[LEARNING_MEMO_SETTING_KEY] ?? "";

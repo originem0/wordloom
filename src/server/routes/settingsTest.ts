@@ -1,5 +1,12 @@
 import { Hono } from "hono";
-import { buildRequestRoot, GEMINI_API_VERSION } from "../services/gemini-transport.js";
+import { streamSSE } from "hono/streaming";
+import {
+  buildRequestRoot,
+  extractGeminiPartsText,
+  GEMINI_API_VERSION,
+  normalizeGeminiModel,
+} from "../services/gemini-transport.js";
+import { buildOpenaiEndpoint } from "../services/openai-compat.js";
 import { z } from "zod";
 import {
   formatFetchError,
@@ -26,9 +33,15 @@ export interface ModelProbeStatus {
   detail?: string;
 }
 
-const NON_GEMINI_CHAT_RE = /embed|tts|audio|speech|tuning|aqa|imagen|veo/i;
-const NON_OPENAI_CHAT_RE = /embed|tts|audio|speech|whisper|dall-e|moderation|rerank|safety-guard|guard-|parse|recraft|voice|flux|imagen|sora|midjourney/i;
+const NON_GEMINI_CHAT_RE = /embed|tts|audio|speech|tuning|aqa|imagen|veo|lyria|robotics/i;
+const NON_OPENAI_CHAT_RE =
+  /embed|tts|audio|speech|whisper|dall-e|moderation|rerank|safety-guard|guard-|parse|recraft|voice|flux|imagen|sora|midjourney|veo|kling|suno|sdxl|stable-diffusion|ocr|transcribe|realtime|bge-|video|seedream|seedance|wanx|cogvideo|hailuo|vidu|runway|luma|pika|ideogram/i;
 const VERIFY_MODEL_LIMIT = 40;
+const VERIFY_CONCURRENCY = 4;
+
+// Leave headroom below nginx's default 60s proxy_read_timeout so a slow probe
+// returns a structured JSON timeout instead of a raw 504 Gateway Timeout.
+const SINGLE_PROBE_MAX_TIMEOUT_MS = 50_000;
 
 async function fetchJson(
   url: string,
@@ -55,7 +68,8 @@ async function fetchJson(
 /**
  * Sends a streaming OpenAI chat completion and reassembles `delta.content`
  * (keeping the connection alive while reasoning models emit thinking deltas).
- * Falls back cleanly when a relay or test double replies with regular JSON.
+ * Falls back cleanly when a relay or test double replies with regular JSON or
+ * omits `text/event-stream` on an SSE body.
  */
 async function fetchOpenaiChatStream(
   url: string,
@@ -114,6 +128,31 @@ async function fetchOpenaiChatStream(
     }
 
     const text = await res.text();
+    const trimmed = text.trimStart();
+    if (!contentType.includes("application/json") && (trimmed.startsWith("data:") || trimmed.startsWith(":"))) {
+      let content = "";
+      let reasoning = "";
+      let finishReason = "";
+      for (const block of text.split(/\r?\n\r?\n/)) {
+        const lines = block.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).replace(/^ /, ""));
+        if (!lines.length) continue;
+        const data = lines.join("\n");
+        if (data === "[DONE]") break;
+        let packet: unknown;
+        try { packet = JSON.parse(data); } catch { continue; }
+        const errMsg = asString(dig(packet, "error", "message"));
+        if (errMsg) return { status: 502, content: "", reasoning: "", finishReason: "", errorMessage: errMsg };
+        const choice = dig(packet, "choices", 0);
+        const deltaText = asString(dig(choice, "delta", "content")) || asString(dig(choice, "message", "content"));
+        const deltaReason = asString(dig(choice, "delta", "reasoning_content")) || asString(dig(choice, "delta", "reasoning"));
+        if (deltaText) content += deltaText;
+        if (deltaReason) reasoning += deltaReason;
+        const fr = asString(dig(choice, "finish_reason"));
+        if (fr) finishReason = fr;
+      }
+      return { status: res.status, content, reasoning, finishReason, errorMessage: "" };
+    }
+
     let json: unknown = {};
     try { json = text ? JSON.parse(text) : {}; } catch { json = {}; }
     const choice = dig(json, "choices", 0);
@@ -124,6 +163,87 @@ async function fetchOpenaiChatStream(
       finishReason: asString(dig(choice, "finish_reason")),
       errorMessage: "",
     };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Sends a streaming Gemini `streamGenerateContent?alt=sse` request and
+ * reassembles visible (non-thought) text parts so thinking models don't time
+ * out on relays or pollute JSON probes with thinking text. Falls back cleanly
+ * when a relay or test double replies with regular JSON.
+ */
+async function fetchGeminiChatStream(
+  url: string,
+  headers: Record<string, string>,
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<{
+  status: number;
+  text: string;
+  finishReason: string;
+  upstream: { message?: string; code?: unknown; type?: unknown };
+  rawText: string;
+}> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      redirect: "error",
+      headers,
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    if (res.status >= 400) {
+      const rawText = await res.text();
+      let json: unknown = {};
+      try { json = rawText ? JSON.parse(rawText) : {}; } catch { json = {}; }
+      return { status: res.status, text: "", finishReason: "", upstream: extractUpstreamError(json), rawText };
+    }
+
+    const contentType = res.headers.get("content-type") ?? "";
+    if (contentType.includes("text/event-stream") && res.body) {
+      let text = "";
+      let finishReason = "";
+      for await (const frame of readSSE(res.body)) {
+        if (frame.data === "[DONE]") break;
+        let packet: unknown;
+        try { packet = JSON.parse(frame.data); } catch { continue; }
+        const upstream = extractUpstreamError(packet);
+        if (upstream.message) {
+          return { status: 502, text: "", finishReason: "", upstream, rawText: frame.data };
+        }
+        const partText = extractGeminiPartsText(packet, { includeThoughts: false });
+        if (partText) text += partText;
+        const fr = asString(dig(packet, "candidates", 0, "finishReason"));
+        if (fr) finishReason = fr;
+      }
+      return { status: res.status, text, finishReason, upstream: {}, rawText: text };
+    }
+
+    const rawText = await res.text();
+    let json: unknown = {};
+    try { json = rawText ? JSON.parse(rawText) : {}; } catch { json = {}; }
+    if (Array.isArray(json)) {
+      let text = "";
+      let finishReason = "";
+      for (const item of json) {
+        const upstream = extractUpstreamError(item);
+        if (upstream.message) return { status: 502, text: "", finishReason: "", upstream, rawText };
+        text += extractGeminiPartsText(item, { includeThoughts: false });
+        const fr = asString(dig(item, "candidates", 0, "finishReason"));
+        if (fr) finishReason = fr;
+      }
+      return { status: res.status, text, finishReason, upstream: {}, rawText };
+    }
+    const upstream = extractUpstreamError(json);
+    if (upstream.message) return { status: res.status, text: "", finishReason: "", upstream, rawText };
+    const text = extractGeminiPartsText(json, { includeThoughts: false });
+    const finishReason = asString(dig(json, "candidates", 0, "finishReason"));
+    return { status: res.status, text, finishReason, upstream: {}, rawText };
   } finally {
     clearTimeout(timer);
   }
@@ -142,12 +262,6 @@ function asString(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function extractGeminiText(payload: unknown): string {
-  const parts = dig(payload, "candidates", 0, "content", "parts");
-  if (!Array.isArray(parts)) return "";
-  return parts.map((p: unknown) => asString(dig(p, "text"))).join("");
-}
-
 function extractUpstreamError(payload: unknown): { message?: string; code?: unknown; type?: unknown } {
   const err = dig(payload, "error");
   if (!err || typeof err !== "object") return {};
@@ -161,11 +275,10 @@ function extractUpstreamError(payload: unknown): { message?: string; code?: unkn
 
 function classifyFailure(status: number, message: string): ModelProbeReason {
   const m = message.toLowerCase();
-  if (status === 401 || status === 403 || /invalid.api.key|unauthorized|invalid token/i.test(m)) return "auth";
+  if (status === 401 || status === 403 || /invalid.api.key|unauthorized|invalid token|api key not valid/i.test(m)) return "auth";
   if (status === 429 || /rate.limit|too many requests|rpm|tpm/i.test(m)) return "rate_limit";
   if (
     status === 404 ||
-    status === 503 ||
     /no available channel|not configured for any group|distributor|model_not_found|does not exist|无可用渠道/i.test(m)
   ) {
     return "no_channel";
@@ -181,6 +294,32 @@ function buildHint(msg: string, warnings: string[], target: string): string | un
   if (m.includes("invalid base url") || m.includes("failed to fetch") || m.includes("econn") || m.includes("timeout")) return "Base URL may be unreachable, blocked, or misconfigured.";
   if (target === "generalModel" && (m.includes("parse") || m.includes("json"))) return "This model did not return valid JSON for responseMimeType=application/json.";
   return undefined;
+}
+
+/**
+ * Put configured/pinned models and popular chat families ahead of long-tail
+ * entries when a relay lists more than `VERIFY_MODEL_LIMIT` models.
+ */
+function prioritizeModelsForVerify(models: string[], priority: string[]): string[] {
+  const pinRank = new Map<string, number>();
+  priority.forEach((m, i) => {
+    const trimmed = m.trim();
+    if (trimmed && !pinRank.has(trimmed)) pinRank.set(trimmed, i);
+  });
+  const familyScore = (m: string) => {
+    if (/gemini-2\.5|gemini-3|claude-(sonnet|opus|haiku|3\.7|4)|gpt-5|gpt-4\.1|gpt-4o|deepseek-(chat|reasoner|v3|r1)|qwen3|kimi-k|glm-[45]/i.test(m)) return 10;
+    if (/flash|sonnet|pro|mini|chat|reasoner/i.test(m)) return 5;
+    return 0;
+  };
+  return [...models].sort((a, b) => {
+    const pa = pinRank.get(a);
+    const pb = pinRank.get(b);
+    if (pa !== undefined || pb !== undefined) {
+      return (pa ?? Number.MAX_SAFE_INTEGER) - (pb ?? Number.MAX_SAFE_INTEGER);
+    }
+    const diff = familyScore(b) - familyScore(a);
+    return diff !== 0 ? diff : a.localeCompare(b);
+  });
 }
 
 const settingTestSchema = z
@@ -203,36 +342,67 @@ const settingTestSchema = z
     slot: z.enum(["gemini", "openai"]).optional(),
     protocol: z.enum(["gemini", "openai"]).optional(),
     verify: z.boolean().optional(),
-    models: z.array(z.string().min(1)).max(80).optional(),
+    models: z.array(z.string().min(1)).max(500).optional(),
+    priorityModels: z.array(z.string().min(1)).max(20).optional(),
   })
   .strict();
 
 // ---------------------------------------------------------------------------
 // Fast streaming liveness probes — abort as soon as the first token arrives
 // (content OR reasoning), so slow thinking models verify in seconds.
+// Supports progressive callback, caller cancellation, and auth short-circuit.
 // ---------------------------------------------------------------------------
 
 async function runPool<T, R>(
   items: T[],
   concurrency: number,
-  worker: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
+  worker: (item: T, index: number, signal: AbortSignal) => Promise<R>,
+  opts: {
+    signal?: AbortSignal;
+    onResult?: (item: T, result: R, index: number) => void | Promise<void>;
+    shouldStop?: (result: R) => boolean;
+  } = {},
+): Promise<Map<number, R>> {
+  const results = new Map<number, R>();
+  const poolController = new AbortController();
+  const combinedSignal = opts.signal
+    ? AbortSignal.any([opts.signal, poolController.signal])
+    : poolController.signal;
+
   let idx = 0;
   let running = 0;
+  let stopped = false;
+
   await new Promise<void>((resolve) => {
     function next() {
-      if (idx >= items.length && running === 0) { resolve(); return; }
-      while (running < concurrency && idx < items.length) {
+      if ((idx >= items.length || stopped || combinedSignal.aborted) && running === 0) {
+        resolve();
+        return;
+      }
+      while (!stopped && !combinedSignal.aborted && running < concurrency && idx < items.length) {
         const i = idx++;
         running++;
-        worker(items[i], i)
-          .then((r) => { results[i] = r; })
-          .finally(() => { running--; next(); });
+        Promise.resolve()
+          .then(() => worker(items[i], i, combinedSignal))
+          .then(async (r) => {
+            if (opts.signal?.aborted) return;
+            results.set(i, r);
+            if (opts.onResult) await opts.onResult(items[i], r, i);
+            if (opts.shouldStop?.(r)) {
+              stopped = true;
+              poolController.abort();
+            }
+          })
+          .catch(() => { /* individual probe errors are handled inside worker */ })
+          .finally(() => {
+            running--;
+            next();
+          });
       }
     }
     next();
   });
+
   return results;
 }
 
@@ -240,12 +410,14 @@ async function probeOpenaiModelStream(
   model: string,
   chatUrl: string,
   apiKey: string,
+  outerSignal?: AbortSignal,
   timeoutMs = 15_000,
 ): Promise<ModelProbeStatus> {
   const started = Date.now();
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+  const signal = outerSignal ? AbortSignal.any([outerSignal, controller.signal]) : controller.signal;
   try {
     const res = await fetch(chatUrl, {
       method: "POST",
@@ -259,7 +431,7 @@ async function probeOpenaiModelStream(
         stream: true,
         messages: [{ role: "user", content: "Reply OK" }],
       }),
-      signal: controller.signal,
+      signal,
     });
 
     if (res.status >= 400) {
@@ -309,7 +481,7 @@ async function probeOpenaiModelStream(
     return { ok: false, latencyMs: Date.now() - started, reason: "error", detail: "Empty response" };
   } catch (e) {
     if (timedOut) return { ok: false, latencyMs: Date.now() - started, reason: "timeout", detail: "Timed out waiting for first token" };
-    const detail = e instanceof Error ? e.message : String(e);
+    const detail = formatFetchError(e);
     return { ok: false, latencyMs: Date.now() - started, reason: "error", detail: detail.slice(0, 120) };
   } finally {
     clearTimeout(timer);
@@ -320,20 +492,23 @@ async function probeGeminiModelStream(
   model: string,
   requestRoot: string,
   headers: Record<string, string>,
+  outerSignal?: AbortSignal,
   timeoutMs = 15_000,
 ): Promise<ModelProbeStatus> {
   const started = Date.now();
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
-  const url = `${requestRoot}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+  const signal = outerSignal ? AbortSignal.any([outerSignal, controller.signal]) : controller.signal;
+  const name = normalizeGeminiModel(model);
+  const url = `${requestRoot}/models/${encodeURIComponent(name)}:streamGenerateContent?alt=sse`;
   try {
     const res = await fetch(url, {
       method: "POST",
       redirect: "error",
       headers,
       body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "Reply OK" }] }] }),
-      signal: controller.signal,
+      signal,
     });
 
     if (res.status >= 400) {
@@ -355,7 +530,8 @@ async function probeGeminiModelStream(
           controller.abort();
           return { ok: false, latencyMs: Date.now() - started, reason: classifyFailure(502, errMsg), detail: errMsg.slice(0, 120) };
         }
-        if (extractGeminiText(packet).length > 0) {
+        // First-token liveness accepts thinking tokens too so reasoning models verify quickly.
+        if (extractGeminiPartsText(packet, { includeThoughts: true }).length > 0) {
           controller.abort();
           return { ok: true, latencyMs: Date.now() - started, reason: "ok" };
         }
@@ -368,13 +544,13 @@ async function probeGeminiModelStream(
     try { json = text ? JSON.parse(text) : {}; } catch { json = {}; }
     const errMsg = extractUpstreamError(json).message;
     if (errMsg) return { ok: false, latencyMs: Date.now() - started, reason: classifyFailure(502, errMsg), detail: errMsg.slice(0, 120) };
-    if (extractGeminiText(json).trim().length > 0) {
+    if (extractGeminiPartsText(json, { includeThoughts: true }).trim().length > 0) {
       return { ok: true, latencyMs: Date.now() - started, reason: "ok" };
     }
     return { ok: false, latencyMs: Date.now() - started, reason: "error", detail: "Empty response" };
   } catch (e) {
     if (timedOut) return { ok: false, latencyMs: Date.now() - started, reason: "timeout", detail: "Timed out waiting for first token" };
-    const detail = e instanceof Error ? e.message : String(e);
+    const detail = formatFetchError(e);
     return { ok: false, latencyMs: Date.now() - started, reason: "error", detail: detail.slice(0, 120) };
   } finally {
     clearTimeout(timer);
@@ -382,8 +558,11 @@ async function probeGeminiModelStream(
 }
 
 // POST /test — test connectivity/model capability using current (or provided) settings.
+// When `verify: true` and the client sends `Accept: text/event-stream`, streams
+// per-model probe events progressively so nginx/Cloudflare never time out.
 settingTestRoutes.post("/test", authMiddleware, async (c) => {
   const started = Date.now();
+  const wantsSSE = /text\/event-stream/i.test(c.req.header("accept") ?? "");
 
   let body: unknown = {};
   try {
@@ -439,7 +618,7 @@ settingTestRoutes.post("/test", authMiddleware, async (c) => {
   }
   const credential = (parsed.data.apiKey ?? stored.apiKey).trim();
   const { timeoutMs: configuredTimeoutMs } = await getRuntimeSettings();
-  const probeTimeoutMs = Math.min(Math.max(configuredTimeoutMs, 20_000), 60_000);
+  const probeTimeoutMs = Math.min(Math.max(configuredTimeoutMs, 20_000), SINGLE_PROBE_MAX_TIMEOUT_MS);
 
   // =========================================================================
   // OpenAI-compatible protocol
@@ -455,19 +634,17 @@ settingTestRoutes.post("/test", authMiddleware, async (c) => {
       if (!openaiBase) return c.json({ ok: false, target, latencyMs: Date.now() - started, error: { message: "OpenAI Base URL not configured." } });
       if (!model) return c.json({ ok: false, target, latencyMs: Date.now() - started, error: { message: "No model specified." } });
 
-      const chatPath = /\/v1\/?$/i.test(openaiBase) ? "chat/completions" : "v1/chat/completions";
-      const chatUrl = `${openaiBase}/${chatPath}`;
+      const chatUrl = buildOpenaiEndpoint(openaiBase, "chat/completions");
 
       let messages: Array<{ role: string; content: string }>;
       let expectJson = false;
       let validateShape: ((parsed: unknown) => string | null) | null = null;
-      const testTimeoutMs = target === "deepModel" ? Math.max(probeTimeoutMs, 60_000) : probeTimeoutMs;
-      let maxTokens = 2048;
+      const testTimeoutMs = target === "deepModel" ? SINGLE_PROBE_MAX_TIMEOUT_MS : probeTimeoutMs;
 
       if (target === "cardsModel") {
-        maxTokens = 4096;
         messages = [
-          { role: "user", content: 'Return JSON only, no markdown fences. Generate a word card for "signal": [{"word":"signal","coreMeaning":"信号","collocations":["signal to"],"examples":[{"level":"B1","sentence":"She gave the signal.","translation":"她发出了信号。"}],"contextLadder":[{"level":1,"sentence":"A signal.","context":"basic"}],"phrases":["signal fire"],"synonyms":["sign"],"antonyms":[]}]' },
+          { role: "system", content: "You are a vocabulary card generator. Return valid JSON only, with no markdown fences or commentary." },
+          { role: "user", content: 'Generate a word card for "signal" using this shape: [{"word":"signal","coreMeaning":"信号","collocations":["signal to"],"examples":[{"level":"basic","sentence":"She gave the signal.","translation":"她发出了信号。"}],"contextLadder":[{"level":1,"sentence":"A signal.","context":"basic"}],"phrases":["signal fire"],"synonyms":["sign"],"antonyms":[]}]' },
         ];
         expectJson = true;
         validateShape = (p) => {
@@ -481,9 +658,9 @@ settingTestRoutes.post("/test", authMiddleware, async (c) => {
           return null;
         };
       } else if (target === "deepModel") {
-        maxTokens = 6000;
         messages = [
-          { role: "user", content: 'Return JSON only, no markdown fences. This is a wiring test, NOT a real analysis: reproduce EXACTLY this JSON structure for the word "diverge" — same fields, at most ONE item per array, every string under 8 words: {"schemaAnalysis":{"coreSchema":"path","coreImageText":"branching road","metaphoricalExtensions":["opinions diverge"],"registerVariation":"formal","etymologyChain":["dis-","vergere"],"sceneActivation":["two roads"]},"familyComparison":[{"word":"diverge","pos":"verb","meaning":"to separate"}],"boundaryTests":[{"pair":"diverge vs deviate","distinction":"diverge implies gradual separation"}]}' },
+          { role: "system", content: "You are a lexical analysis assistant. Return valid JSON only, with no markdown fences or commentary." },
+          { role: "user", content: 'This is a wiring test, NOT a real analysis: reproduce EXACTLY this JSON structure for the word "diverge" — same fields, at most ONE item per array, every string under 8 words: {"schemaAnalysis":{"coreSchema":"path","coreImageText":"branching road","metaphoricalExtensions":["opinions diverge"],"registerVariation":"formal","etymologyChain":["dis-","vergere"],"sceneActivation":["two roads"]},"familyComparison":[{"word":"diverge","pos":"verb","meaning":"to separate"}],"boundaryTests":[{"pair":"diverge vs deviate","distinction":"diverge implies gradual separation"}]}' },
         ];
         expectJson = true;
         validateShape = (p) => {
@@ -498,26 +675,36 @@ settingTestRoutes.post("/test", authMiddleware, async (c) => {
         };
       } else {
         messages = [
-          { role: "user", content: "Translate to Simplified Chinese, output plain text only: A red kite hangs above a quiet field." },
+          { role: "system", content: "You are a vocabulary extraction assistant. Return a JSON array of English word strings only, no markdown fences." },
+          { role: "user", content: "Extract 2-3 useful English vocabulary words from this sentence as a JSON array of strings: A vibrant kite lingered above the tranquil meadow." },
         ];
+        expectJson = true;
+        validateShape = (p) => {
+          if (!Array.isArray(p)) return "Expected JSON array of strings";
+          if (!p.some((x) => typeof x === "string" && x.trim().length > 0)) return "Expected at least one string in JSON array";
+          return null;
+        };
       }
 
       try {
-        const res = await fetchOpenaiChatStream(chatUrl, openaiKey, { model, messages, max_tokens: maxTokens }, testTimeoutMs);
+        // Mirror live calls: omit max_tokens so strict models (o3/gpt-5 that
+        // reject max_tokens in favor of max_completion_tokens) and verbose
+        // reasoning models aren't falsely failed by a probe-only cap.
+        const res = await fetchOpenaiChatStream(chatUrl, openaiKey, { model, messages }, testTimeoutMs);
         if (res.status >= 400 || res.errorMessage) {
           return c.json({ ok: false, target, latencyMs: Date.now() - started, model, error: { message: res.errorMessage || `HTTP ${res.status}` } });
         }
-        const truncatedByLength = res.finishReason === "length";
+        const truncatedByLength = res.finishReason.toLowerCase() === "length";
         if (truncatedByLength && (expectJson || !res.content)) {
           const detail = !res.content && res.reasoning
-            ? "reasoning tokens exhausted the test budget before final content"
-            : "the model needs a bigger test budget (verbose or reasoning model)";
+            ? "reasoning tokens exhausted the model's output limit before final content"
+            : "the model hit its output token limit mid-response";
           return c.json({
             ok: false,
             target,
             latencyMs: Date.now() - started,
             model,
-            error: { message: `Output truncated at max_tokens=${maxTokens} (finish_reason=length) — ${detail}; live generation is uncapped and unaffected.` },
+            error: { message: `Output truncated (finish_reason=length) — ${detail}.` },
           });
         }
         if (!res.content) {
@@ -555,9 +742,7 @@ settingTestRoutes.post("/test", authMiddleware, async (c) => {
       });
     }
 
-    const modelsUrl = /\/v1\/?$/i.test(openaiBase)
-      ? `${openaiBase}/models`
-      : `${openaiBase}/v1/models`;
+    const modelsUrl = buildOpenaiEndpoint(openaiBase, "models");
 
     if (reachability) {
       try {
@@ -638,15 +823,97 @@ settingTestRoutes.post("/test", authMiddleware, async (c) => {
         });
       }
 
-      const chatPath = /\/v1\/?$/i.test(openaiBase) ? "chat/completions" : "v1/chat/completions";
-      const chatUrl = `${openaiBase}/${chatPath}`;
-      const toProbe = chatCandidates.slice(0, VERIFY_MODEL_LIMIT);
-      const probeResults = await runPool(toProbe, 6, (m) => probeOpenaiModelStream(m, chatUrl, openaiKey));
+      const chatUrl = buildOpenaiEndpoint(openaiBase, "chat/completions");
+      const ordered = prioritizeModelsForVerify(chatCandidates, parsed.data.priorityModels ?? []);
+      const toProbe = ordered.slice(0, VERIFY_MODEL_LIMIT);
+
+      if (wantsSSE) {
+        c.header("X-Accel-Buffering", "no");
+        const abort = new AbortController();
+        return streamSSE(c, async (stream) => {
+          stream.onAbort(() => abort.abort());
+          const signal = AbortSignal.any([abort.signal, c.req.raw.signal]);
+          await stream.writeSSE({
+            event: "init",
+            data: JSON.stringify({
+              allModels: chatCandidates,
+              toProbe,
+              totalListed: listed.length,
+              filteredOut,
+              truncated: chatCandidates.length > VERIFY_MODEL_LIMIT,
+            }),
+          });
+          const statuses: Record<string, ModelProbeStatus> = {};
+          const verifiedModels: string[] = [];
+          let authAborted = false;
+          await runPool(
+            toProbe,
+            VERIFY_CONCURRENCY,
+            (m, _i, poolSignal) => probeOpenaiModelStream(m, chatUrl, openaiKey, poolSignal),
+            {
+              signal,
+              shouldStop: (r) => {
+                if (r.reason === "auth") {
+                  authAborted = true;
+                  return true;
+                }
+                return false;
+              },
+              onResult: async (m, st) => {
+                statuses[m] = st;
+                if (st.ok) verifiedModels.push(m);
+                await stream.writeSSE({ event: "probe", data: JSON.stringify({ model: m, status: st }) });
+              },
+            },
+          );
+          if (!signal.aborted) {
+            await stream.writeSSE({
+              event: "done",
+              data: JSON.stringify({
+                ok: true,
+                target,
+                latencyMs: Date.now() - started,
+                requestUrl: modelsUrl,
+                result: {
+                  modelCount: verifiedModels.length,
+                  models: verifiedModels,
+                  allModels: chatCandidates,
+                  statuses,
+                  filteredOut,
+                  truncated: chatCandidates.length > VERIFY_MODEL_LIMIT,
+                  authAborted,
+                  totalListed: listed.length,
+                  verified: true,
+                },
+              }),
+            });
+          }
+        });
+      }
+
+      let authAborted = false;
+      const probeMap = await runPool(
+        toProbe,
+        VERIFY_CONCURRENCY,
+        (m, _i, poolSignal) => probeOpenaiModelStream(m, chatUrl, openaiKey, poolSignal),
+        {
+          signal: c.req.raw.signal,
+          shouldStop: (r) => {
+            if (r.reason === "auth") {
+              authAborted = true;
+              return true;
+            }
+            return false;
+          },
+        },
+      );
       const statuses: Record<string, ModelProbeStatus> = {};
       const verifiedModels: string[] = [];
       for (let i = 0; i < toProbe.length; i++) {
-        statuses[toProbe[i]] = probeResults[i];
-        if (probeResults[i].ok) verifiedModels.push(toProbe[i]);
+        const st = probeMap.get(i);
+        if (!st) continue;
+        statuses[toProbe[i]] = st;
+        if (st.ok) verifiedModels.push(toProbe[i]);
       }
 
       return c.json({
@@ -661,6 +928,7 @@ settingTestRoutes.post("/test", authMiddleware, async (c) => {
           statuses,
           filteredOut,
           truncated: chatCandidates.length > VERIFY_MODEL_LIMIT,
+          authAborted,
           totalListed: listed.length,
           verified: true,
         },
@@ -782,13 +1050,96 @@ settingTestRoutes.post("/test", authMiddleware, async (c) => {
       const shouldVerify = parsed.data.verify === true && isListTarget;
 
       if (shouldVerify) {
-        const toProbe = chatCandidates.slice(0, VERIFY_MODEL_LIMIT);
-        const probeResults = await runPool(toProbe, 6, (m) => probeGeminiModelStream(m, requestRoot, headers));
+        const ordered = prioritizeModelsForVerify(chatCandidates, parsed.data.priorityModels ?? []);
+        const toProbe = ordered.slice(0, VERIFY_MODEL_LIMIT);
+
+        if (wantsSSE) {
+          c.header("X-Accel-Buffering", "no");
+          const abort = new AbortController();
+          return streamSSE(c, async (stream) => {
+            stream.onAbort(() => abort.abort());
+            const signal = AbortSignal.any([abort.signal, c.req.raw.signal]);
+            await stream.writeSSE({
+              event: "init",
+              data: JSON.stringify({
+                allModels: chatCandidates,
+                toProbe,
+                totalListed: names.length,
+                filteredOut,
+                truncated: chatCandidates.length > VERIFY_MODEL_LIMIT,
+              }),
+            });
+            const statuses: Record<string, ModelProbeStatus> = {};
+            const verifiedModels: string[] = [];
+            let authAborted = false;
+            await runPool(
+              toProbe,
+              VERIFY_CONCURRENCY,
+              (m, _i, poolSignal) => probeGeminiModelStream(m, requestRoot, headers, poolSignal),
+              {
+                signal,
+                shouldStop: (r) => {
+                  if (r.reason === "auth") {
+                    authAborted = true;
+                    return true;
+                  }
+                  return false;
+                },
+                onResult: async (m, st) => {
+                  statuses[m] = st;
+                  if (st.ok) verifiedModels.push(m);
+                  await stream.writeSSE({ event: "probe", data: JSON.stringify({ model: m, status: st }) });
+                },
+              },
+            );
+            if (!signal.aborted) {
+              await stream.writeSSE({
+                event: "done",
+                data: JSON.stringify({
+                  ok: true,
+                  ...baseRequest,
+                  latencyMs: Date.now() - started,
+                  requestUrl: url,
+                  result: {
+                    modelCount: verifiedModels.length,
+                    models: verifiedModels,
+                    allModels: chatCandidates,
+                    statuses,
+                    filteredOut,
+                    truncated: chatCandidates.length > VERIFY_MODEL_LIMIT,
+                    authAborted,
+                    totalListed: names.length,
+                    verified: true,
+                  },
+                }),
+              });
+            }
+          });
+        }
+
+        let authAborted = false;
+        const probeMap = await runPool(
+          toProbe,
+          VERIFY_CONCURRENCY,
+          (m, _i, poolSignal) => probeGeminiModelStream(m, requestRoot, headers, poolSignal),
+          {
+            signal: c.req.raw.signal,
+            shouldStop: (r) => {
+              if (r.reason === "auth") {
+                authAborted = true;
+                return true;
+              }
+              return false;
+            },
+          },
+        );
         const statuses: Record<string, ModelProbeStatus> = {};
         const verifiedModels: string[] = [];
         for (let i = 0; i < toProbe.length; i++) {
-          statuses[toProbe[i]] = probeResults[i];
-          if (probeResults[i].ok) verifiedModels.push(toProbe[i]);
+          const st = probeMap.get(i);
+          if (!st) continue;
+          statuses[toProbe[i]] = st;
+          if (st.ok) verifiedModels.push(toProbe[i]);
         }
         return c.json({
           ok: true,
@@ -802,6 +1153,7 @@ settingTestRoutes.post("/test", authMiddleware, async (c) => {
             statuses,
             filteredOut,
             truncated: chatCandidates.length > VERIFY_MODEL_LIMIT,
+            authAborted,
             totalListed: names.length,
             verified: true,
           },
@@ -840,21 +1192,19 @@ settingTestRoutes.post("/test", authMiddleware, async (c) => {
 
   if (target === "generalModel") {
     const model = await resolveModel(["general_model"], "gemini-2.5-flash");
-    const url = `${requestRoot}/models/${encodeURIComponent(model)}:generateContent`;
+    const url = `${requestRoot}/models/${encodeURIComponent(normalizeGeminiModel(model))}:streamGenerateContent?alt=sse`;
     const payload = {
       contents: [{ role: "user", parts: [{ text: 'Return JSON only: {"ok": true, "n": 1}' }] }],
       generationConfig: { responseMimeType: "application/json" },
     };
     try {
-      const res = await fetchJson(url, { headers, method: "POST", body: JSON.stringify(payload), timeoutMs: probeTimeoutMs });
-      const upstream = extractUpstreamError(res.json);
-      if (res.status >= 400 || upstream.message) {
-        return fail(upstream.message || `HTTP ${res.status}: ${res.text.slice(0, 200)}`, { status: res.status, requestUrl: url, model, upstream });
+      const res = await fetchGeminiChatStream(url, headers, payload, probeTimeoutMs);
+      if (res.status >= 400 || res.upstream.message) {
+        return fail(res.upstream.message || `HTTP ${res.status}: ${res.rawText.slice(0, 200)}`, { status: res.status, requestUrl: url, model, upstream: res.upstream });
       }
-      const text = extractGeminiText(res.json);
       let parsedJson: unknown;
-      try { parsedJson = JSON.parse(extractJsonCandidate(text)); } catch (e) {
-        return fail(`JSON.parse failed: ${e instanceof Error ? e.message : String(e)}`, { requestUrl: url, model, rawText: text.slice(0, 220) });
+      try { parsedJson = JSON.parse(extractJsonCandidate(res.text)); } catch (e) {
+        return fail(`JSON.parse failed: ${e instanceof Error ? e.message : String(e)}`, { requestUrl: url, model, rawText: res.text.slice(0, 220) });
       }
       const isProd = process.env.NODE_ENV === "production";
       const parsedType = Array.isArray(parsedJson) ? "array" : typeof parsedJson;
@@ -864,87 +1214,90 @@ settingTestRoutes.post("/test", authMiddleware, async (c) => {
         latencyMs: Date.now() - started,
         requestUrl: url,
         model,
-        result: isProd ? { parsedType } : { rawText: text.slice(0, 220), parsedType, parsedJson },
+        result: isProd ? { parsedType } : { rawText: res.text.slice(0, 220), parsedType, parsedJson },
       });
     } catch (e) {
-      return fail(e instanceof Error ? e.message : String(e), { requestUrl: url, model, code: "NETWORK_ERROR" });
+      return fail(formatFetchError(e), { requestUrl: url, model, code: "NETWORK_ERROR" });
     }
   }
 
   if (target === "utilityModel") {
     const model = await resolveModel(slot === "openai" ? ["utility_openai_model"] : ["utility_model", "general_model"], "gemini-2.5-flash");
-    const url = `${requestRoot}/models/${encodeURIComponent(model)}:generateContent`;
+    const url = `${requestRoot}/models/${encodeURIComponent(normalizeGeminiModel(model))}:streamGenerateContent?alt=sse`;
     const payload = {
-      contents: [{ role: "user", parts: [{ text: "Translate to Simplified Chinese, output plain text only: A red kite hangs above a quiet field." }] }],
+      contents: [{ role: "user", parts: [{ text: "Extract 2-3 useful English vocabulary words from this sentence as a JSON array of strings: A vibrant kite lingered above the tranquil meadow." }] }],
+      generationConfig: { responseMimeType: "application/json" },
     };
     try {
-      const res = await fetchJson(url, { headers, method: "POST", body: JSON.stringify(payload), timeoutMs: probeTimeoutMs });
-      const upstream = extractUpstreamError(res.json);
-      if (res.status >= 400 || upstream.message) {
-        return fail(upstream.message || `HTTP ${res.status}: ${res.text.slice(0, 200)}`, { status: res.status, requestUrl: url, model, upstream });
+      const res = await fetchGeminiChatStream(url, headers, payload, probeTimeoutMs);
+      if (res.status >= 400 || res.upstream.message) {
+        return fail(res.upstream.message || `HTTP ${res.status}: ${res.rawText.slice(0, 200)}`, { status: res.status, requestUrl: url, model, upstream: res.upstream });
       }
-      const text = extractGeminiText(res.json).trim();
+      const text = res.text.trim();
       if (!text) return fail("Model returned empty text.", { requestUrl: url, model });
-      return c.json({ ok: true, ...baseRequest, latencyMs: Date.now() - started, requestUrl: url, model, result: { mode: "plain-text", sample: text.slice(0, 120) } });
+      let parsedJson: unknown;
+      try { parsedJson = JSON.parse(extractJsonCandidate(text)); } catch (e) {
+        return fail(`JSON.parse failed: ${e instanceof Error ? e.message : String(e)}`, { requestUrl: url, model, rawText: text.slice(0, 220) });
+      }
+      if (!Array.isArray(parsedJson) || !parsedJson.some((x) => typeof x === "string" && x.trim().length > 0)) {
+        return fail("Utility probe expected a JSON array of words.", { requestUrl: url, model, rawText: text.slice(0, 220) });
+      }
+      return c.json({ ok: true, ...baseRequest, latencyMs: Date.now() - started, requestUrl: url, model, result: { mode: "json-words", sample: text.slice(0, 120) } });
     } catch (e) {
-      return fail(e instanceof Error ? e.message : String(e), { requestUrl: url, model, code: "NETWORK_ERROR" });
+      return fail(formatFetchError(e), { requestUrl: url, model, code: "NETWORK_ERROR" });
     }
   }
 
   if (target === "cardsModel") {
     const model = await resolveModel(slot === "openai" ? ["cards_openai_model"] : ["cards_model", "general_model"], "gemini-2.5-flash");
-    const url = `${requestRoot}/models/${encodeURIComponent(model)}:generateContent`;
+    const url = `${requestRoot}/models/${encodeURIComponent(normalizeGeminiModel(model))}:streamGenerateContent?alt=sse`;
     const payload = {
       contents: [{ role: "user", parts: [{ text: 'Return JSON only: [{"word":"signal","coreMeaning":"信号","collocations":[],"examples":[],"contextLadder":[],"phrases":[],"synonyms":[],"antonyms":[]}]' }] }],
       generationConfig: { responseMimeType: "application/json" },
     };
     try {
-      const res = await fetchJson(url, { headers, method: "POST", body: JSON.stringify(payload), timeoutMs: probeTimeoutMs });
-      const upstream = extractUpstreamError(res.json);
-      if (res.status >= 400 || upstream.message) {
-        return fail(upstream.message || `HTTP ${res.status}: ${res.text.slice(0, 200)}`, { status: res.status, requestUrl: url, model, upstream });
+      const res = await fetchGeminiChatStream(url, headers, payload, probeTimeoutMs);
+      if (res.status >= 400 || res.upstream.message) {
+        return fail(res.upstream.message || `HTTP ${res.status}: ${res.rawText.slice(0, 200)}`, { status: res.status, requestUrl: url, model, upstream: res.upstream });
       }
-      const text = extractGeminiText(res.json);
       let parsedJson: unknown;
-      try { parsedJson = JSON.parse(extractJsonCandidate(text)); } catch (e) {
-        return fail(`JSON.parse failed: ${e instanceof Error ? e.message : String(e)}`, { requestUrl: url, model, rawText: text.slice(0, 220) });
+      try { parsedJson = JSON.parse(extractJsonCandidate(res.text)); } catch (e) {
+        return fail(`JSON.parse failed: ${e instanceof Error ? e.message : String(e)}`, { requestUrl: url, model, rawText: res.text.slice(0, 220) });
       }
       const normalized = normalizeCardsPayload(parsedJson);
       const first = Array.isArray(normalized) ? normalized[0] : null;
       if (!first || typeof first !== "object" || !("word" in (first as object))) {
-        return fail("Cards probe returned unexpected JSON shape.", { requestUrl: url, model, rawText: text.slice(0, 220) });
+        return fail("Cards probe returned unexpected JSON shape.", { requestUrl: url, model, rawText: res.text.slice(0, 220) });
       }
       return c.json({ ok: true, ...baseRequest, latencyMs: Date.now() - started, requestUrl: url, model, result: { mode: "json-cards", stableJson: true } });
     } catch (e) {
-      return fail(e instanceof Error ? e.message : String(e), { requestUrl: url, model, code: "NETWORK_ERROR" });
+      return fail(formatFetchError(e), { requestUrl: url, model, code: "NETWORK_ERROR" });
     }
   }
 
   if (target === "deepModel") {
     const model = await resolveModel(slot === "openai" ? ["deep_openai_model"] : ["deep_model", "general_model"], "gemini-2.5-flash");
-    const url = `${requestRoot}/models/${encodeURIComponent(model)}:generateContent`;
+    const url = `${requestRoot}/models/${encodeURIComponent(normalizeGeminiModel(model))}:streamGenerateContent?alt=sse`;
     const payload = {
-      contents: [{ role: "user", parts: [{ text: 'Return JSON only with keys familyComparison, schemaAnalysis, boundaryTests for word "diverge". schemaAnalysis must contain coreSchema and coreImageText.' }] }],
+      contents: [{ role: "user", parts: [{ text: 'Return JSON only with keys familyComparison, schemaAnalysis, boundaryTests for word "diverge". schemaAnalysis must contain coreSchema and coreImageText. Keep every string under 8 words and at most one item per array.' }] }],
       generationConfig: { responseMimeType: "application/json" },
     };
     try {
-      const res = await fetchJson(url, { headers, method: "POST", body: JSON.stringify(payload), timeoutMs: Math.max(probeTimeoutMs, 60_000) });
-      const upstream = extractUpstreamError(res.json);
-      if (res.status >= 400 || upstream.message) {
-        return fail(upstream.message || `HTTP ${res.status}: ${res.text.slice(0, 200)}`, { status: res.status, requestUrl: url, model, upstream });
+      const res = await fetchGeminiChatStream(url, headers, payload, SINGLE_PROBE_MAX_TIMEOUT_MS);
+      if (res.status >= 400 || res.upstream.message) {
+        return fail(res.upstream.message || `HTTP ${res.status}: ${res.rawText.slice(0, 200)}`, { status: res.status, requestUrl: url, model, upstream: res.upstream });
       }
-      const text = extractGeminiText(res.json);
       let parsedJson: unknown;
-      try { parsedJson = JSON.parse(extractJsonCandidate(text)); } catch (e) {
-        return fail(`JSON.parse failed: ${e instanceof Error ? e.message : String(e)}`, { requestUrl: url, model, rawText: text.slice(0, 220) });
+      try { parsedJson = JSON.parse(extractJsonCandidate(res.text)); } catch (e) {
+        return fail(`JSON.parse failed: ${e instanceof Error ? e.message : String(e)}`, { requestUrl: url, model, rawText: res.text.slice(0, 220) });
       }
       const okShape = dig(parsedJson, "schemaAnalysis") && dig(parsedJson, "familyComparison") !== undefined && dig(parsedJson, "boundaryTests") !== undefined;
       if (!okShape) {
-        return fail("Deep probe returned incomplete JSON structure.", { requestUrl: url, model, rawText: text.slice(0, 220) });
+        return fail("Deep probe returned incomplete JSON structure.", { requestUrl: url, model, rawText: res.text.slice(0, 220) });
       }
       return c.json({ ok: true, ...baseRequest, latencyMs: Date.now() - started, requestUrl: url, model, result: { mode: "json-deep", hasSchemaAnalysis: true } });
     } catch (e) {
-      return fail(e instanceof Error ? e.message : String(e), { requestUrl: url, model, code: "NETWORK_ERROR" });
+      return fail(formatFetchError(e), { requestUrl: url, model, code: "NETWORK_ERROR" });
     }
   }
 

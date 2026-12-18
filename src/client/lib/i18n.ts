@@ -32,6 +32,13 @@ export function errorMessage(error: unknown): string {
     };
     const message = error.code && messages[error.code];
     if (message) return translate(...message);
+    const reason =
+      error.body && typeof error.body === "object" && "reason" in error.body && typeof (error.body as { reason?: unknown }).reason === "string"
+        ? (error.body as { reason: string }).reason
+        : null;
+    if (reason === "timeout") return translate("模型响应超时，请重试或在 AI 配置中设置后备模型。", "The model timed out. Try again or set a fallback model in AI Providers.");
+    if (reason === "busy") return translate("模型服务正忙，请稍后重试。", "The model service is busy. Please try again later.");
+    if (reason === "not configured") return translate("尚未配置可用模型，请前往 AI 配置检查。", "No model is configured yet. Check AI Providers.");
     if (error.status === 401) return translate("请先登录管理员账号。", "Please sign in as an administrator.");
     if (error.status === 403) return translate("请求被拒绝。", "The request was rejected.");
     if (error.status === 404) return translate("这条记录已不存在。", "This item no longer exists.");

@@ -258,6 +258,7 @@ describe("the guard on the expression library", () => {
       "POST /api/expressions/1/encounters",
       "POST /api/expressions/attempts/1/judge",
       "POST /api/expressions/attempts/1/overturn",
+      "POST /api/expressions/batch-status",
       "POST /api/expressions/pick",
       "POST /api/expressions/practice",
       "POST /api/expressions/speech",
@@ -884,7 +885,7 @@ describe("annotating on request", () => {
     model.mockImplementation(answer);
     const res = await annotate(id);
     expect(res.status).toBe(502);
-    expect(await res.json()).toEqual({ error: "Annotation failed", code: "ANNOTATE_FAILED" });
+    expect(await res.json()).toEqual({ error: "Annotation failed", code: "ANNOTATE_FAILED", reason });
     expect(await row(id)).toEqual(before);
     expect(printed()).toContain(`[expressions] annotate #${id} failed: ${reason}`);
     expect(printed()).not.toContain(MARKER);

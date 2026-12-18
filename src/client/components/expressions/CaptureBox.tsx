@@ -29,6 +29,7 @@ export function CaptureBox({ onSaved }: { onSaved: (id: number) => void }) {
   const [held, setHeld] = useState<Held | null>(null);
   const { source } = useLastSource();
   const [title, setTitle] = useState("");
+  const [practiceOnSave, setPracticeOnSave] = useState(false);
   const draftVersion = useRef(0);
   const capture = useCapture();
   const metAgain = useMetAgain();
@@ -78,18 +79,21 @@ export function CaptureBox({ onSaved }: { onSaved: (id: number) => void }) {
   const save = (met: EncounterRequest, withFocus: string | undefined, force?: true) => {
     const version = draftVersion.current;
     const focusRange = withFocus && draft.focus === withFocus && met.text === box ? { start: sel[0], end: sel[1] } : undefined;
-    capture.mutate({ ...met, focus: withFocus, ...(focusRange && { focusRange }), force }, {
-      onSuccess: (saved) => {
-        if (version === draftVersion.current) clear();
-        onSaved(saved.id);
+    capture.mutate(
+      { ...met, focus: withFocus, ...(focusRange && { focusRange }), ...(practiceOnSave && { status: "active" }), force },
+      {
+        onSuccess: (saved) => {
+          if (version === draftVersion.current) clear();
+          onSaved(saved.id);
+        },
+        // A 409 is a question, not a refusal: nothing was saved, and the text
+        // stays in the box until the user says which of the two it is.
+        onError: (e) =>
+          e instanceof ApiError && e.code === "DUPLICATE"
+            ? version === draftVersion.current && setHeld({ met, focus: withFocus, existing: (e.body as DuplicateResponse).existing ?? [] })
+            : failed(e),
       },
-      // A 409 is a question, not a refusal: nothing was saved, and the text
-      // stays in the box until the user says which of the two it is.
-      onError: (e) =>
-        e instanceof ApiError && e.code === "DUPLICATE"
-          ? version === draftVersion.current && setHeld({ met, focus: withFocus, existing: (e.body as DuplicateResponse).existing ?? [] })
-          : failed(e),
-    });
+    );
   };
   const submit = () =>
     save({
@@ -160,7 +164,15 @@ export function CaptureBox({ onSaved }: { onSaved: (id: number) => void }) {
             <X />
           </Button>
         )}
-        <div className="ml-auto flex gap-1.5">
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground select-none">
+            <input
+              type="checkbox"
+              checked={practiceOnSave}
+              onChange={(e) => setPracticeOnSave(e.target.checked)}
+            />
+            {t("同时加入练习", "Also practice")}
+          </label>
           {box.trim().includes("\n") && (
             <Button variant="ghost" disabled={box.length > EXPRESSION_LIMITS.paste || waiting} onClick={choose}>
               {picker.isPending && <Loader2 className="animate-spin" />}

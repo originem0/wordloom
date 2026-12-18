@@ -107,6 +107,7 @@ export interface CardJobResult {
   success: number[];
   existing?: number[];
   failed: { word: string; error: string }[];
+  deepBatchJobId?: string;
 }
 
 export interface CardGenerateResult {

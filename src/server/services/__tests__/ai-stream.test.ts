@@ -124,11 +124,32 @@ describe("a conversation on the real streaming channel", () => {
     gateway.mockResolvedValueOnce(response(`${delta("A partial reply.")}${finish}${END}`));
     await expect(generateTextStream("expressions", { ...CALL, onDelta: onDelta() })).rejects.toThrow();
   });
+
+  it.each(["end_turn", "STOP"])("accepts relay finish_reason=%s and ignores non-JSON keepalive data frames", async (finishReason) => {
+    await configure();
+    const finish = `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: finishReason }] })}\n\n`;
+    gateway.mockResolvedValueOnce(response(`data: keepalive\n\n${delta("Natural reply.")}${finish}${END}`));
+    const received = onDelta();
+    expect(await generateTextStream("expressions", { ...CALL, onDelta: received })).toBe("Natural reply.");
+    expect(received).toHaveBeenCalledExactlyOnceWith("Natural reply.");
+  });
 });
 
-describe("a conversation's quick retry and deadline", () => {
-  it("retries a quick transient response once before any words have arrived, on the same model and clock", async () => {
+describe("a conversation's quick retry, fallback and deadline", () => {
+  it("fails over to the fallback model on a transient response before any words have arrived", async () => {
     await configure();
+    gateway.mockResolvedValueOnce(new Response("unavailable", { status: 503 }));
+    gateway.mockResolvedValueOnce(response(`${delta("A recovered reply.")}${STOP}${END}`));
+    const received = onDelta();
+    expect(await generateTextStream("expressions", { ...CALL, onDelta: received, retryFast: true })).toBe("A recovered reply.");
+    expect(gateway).toHaveBeenCalledTimes(2);
+    expect(sent(0).model).toBe("cards-m");
+    expect(sent(1).model).toBe("fallback-m");
+    expect(received.mock.calls.map(([text]) => text)).toEqual(["A recovered reply."]);
+  });
+
+  it("retries a quick transient response once on the same model when no fallback model is configured", async () => {
+    await configure({ ...OPENAI, cards_openai_fallback_model: "" });
     gateway.mockResolvedValueOnce(new Response("unavailable", { status: 503 }));
     gateway.mockResolvedValueOnce(response(`${delta("A recovered reply.")}${STOP}${END}`));
     const received = onDelta();
@@ -141,7 +162,7 @@ describe("a conversation's quick retry and deadline", () => {
   });
 
   it("retries no more than once", async () => {
-    await configure();
+    await configure({ ...OPENAI, cards_openai_fallback_model: "" });
     gateway.mockImplementation(async () => new Response("unavailable", { status: 503 }));
     await expect(generateTextStream("expressions", { ...CALL, onDelta: onDelta(), retryFast: true })).rejects.toThrow(/503/);
     expect(gateway).toHaveBeenCalledTimes(2);
@@ -177,9 +198,9 @@ describe("a conversation's quick retry and deadline", () => {
     expect(gateway).toHaveBeenCalledTimes(1);
   });
 
-  it("does not retry a transient response that arrives after the first five seconds", async () => {
+  it("does not retry a transient response that arrives after the first five seconds (no fallback)", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-    await configure();
+    await configure({ ...OPENAI, cards_openai_fallback_model: "" });
     gateway.mockImplementationOnce(() => new Promise<Response>((resolve) => {
       setTimeout(() => resolve(new Response("unavailable", { status: 503 })), 6000);
     }));
@@ -192,7 +213,7 @@ describe("a conversation's quick retry and deadline", () => {
 
   it("does not restart the 45 second clock for the retry", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
-    await configure();
+    await configure({ ...OPENAI, cards_openai_fallback_model: "" });
     gateway.mockImplementationOnce(() => new Promise<Response>((resolve) => {
       setTimeout(() => resolve(new Response("unavailable", { status: 503 })), 4000);
     }));
@@ -239,7 +260,7 @@ describe("a conversation's quick retry and deadline", () => {
 
   it("keeps the 45 second limit and aborts the network request when it expires", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    await configure();
+    await configure({ ...OPENAI, cards_openai_fallback_model: "" });
     gateway.mockImplementation(hang);
     const rejected = expect(generateTextStream("expressions", { ...CALL, onDelta: onDelta(), retryFast: true })).rejects.toThrow("timeout after 45000ms");
     await vi.waitFor(() => expect(gateway).toHaveBeenCalledTimes(1));
@@ -253,7 +274,7 @@ describe("a conversation's quick retry and deadline", () => {
 
   it("shares slots with JSON calls and spends queue time from the same 45 second limit", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    await configure();
+    await configure({ ...OPENAI, cards_openai_fallback_model: "" });
     gateway.mockImplementation(hang);
     const first = [1, 2, 3].map(() => generateJson("expressions", CALL).catch(() => "gave up"));
     await vi.waitFor(() => expect(gateway).toHaveBeenCalledTimes(3));

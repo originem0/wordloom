@@ -87,10 +87,9 @@ export function AttemptResult({ result, expressionId, onChange }: {
         )}
         <span className={`rounded-full px-2 py-0.5 text-xs ${result.counted ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" : "bg-muted text-muted-foreground"}`}>
           {result.counted
-            ? t(
-                `已推进进度${result.nextDueAt ? ` · 下次 ${shortDay(result.nextDueAt)}` : ""}`,
-                `Progress advanced${result.nextDueAt ? ` · next ${shortDay(result.nextDueAt)}` : ""}`,
-              )
+            ? result.nextDueAt
+              ? t(`已推进进度 · 下次 ${shortDay(result.nextDueAt)}`, `Progress advanced · next ${shortDay(result.nextDueAt)}`)
+              : t("已掌握 · 自动退出练习队列", "Mastered · graduated from practice queue")
             : t("未计入推进（跟写或未用上）", "Not counted (warm-up or not used)")}
         </span>
       </div>
@@ -117,7 +116,7 @@ export function AttemptResult({ result, expressionId, onChange }: {
           {overturn.isPending && <Loader2 className="animate-spin" />}
           {pass ? t("其实没用上", "I did not use it") : t("判错了，我用上了", "I used it; the judgement is wrong")}
         </Button>
-        {result.verdict === "conveyed" && !result.counted && expressionId !== undefined && (
+        {!result.counted && expressionId !== undefined && (
           snoozed ? (
             <span className="text-xs text-muted-foreground">{t("已推迟到明天", "Snoozed to tomorrow")}</span>
           ) : (

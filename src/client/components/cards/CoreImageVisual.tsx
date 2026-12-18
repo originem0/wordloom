@@ -30,8 +30,8 @@ function coreScene({ word, pos, schemaAnalysis: schema }: SceneCard, t: typeof t
   const raw = schema?.coreSvg?.trim();
   const caption = schema?.coreImageText?.trim();
   const example = schema?.coreImageExample?.trim();
-  // A newly written scene owns its drawing, including the choice to omit it.
-  if (example) return { raw, caption, example };
+  // A card with its own generated SVG owns its illustration and caption.
+  if (raw && example) return { raw, caption };
   const reviewed = reviewedCoreScene(key, pos, t);
   if (reviewed || !schema) return reviewed;
   const type = schema.coreSchema?.trim().toLowerCase();
@@ -100,8 +100,7 @@ export function CoreImageVisual({ card }: { card: SceneCard }) {
     <section className="core-image">
       <h2>{t("核心意象", "Core image")}</h2>
       {(scene.raw || scene.drawing) && <CoreDrawing word={card.word} raw={scene.raw} drawing={scene.drawing} />}
-      {scene.caption && <p className="core-caption">{scene.example ? <BoldMarkup text={scene.caption} /> : scene.caption}</p>}
-      {scene.example && <p className="core-example" lang="en"><BoldMarkup text={scene.example} /></p>}
+      {scene.caption && <p className="core-caption"><BoldMarkup text={scene.caption} /></p>}
     </section>
   );
 }

@@ -28,8 +28,7 @@ Return a JSON array of card objects.`;
 // ---------------------------------------------------------------------------
 
 // The word is classified first because the fields that follow depend on it:
-// which axes separate the family, and whether a drawing says anything at all.
-// A diagram was mandatory once, and abstract words got one that fit nothing.
+// which axes separate the family, and how the core image scene should be framed.
 export const DEEP_PROMPT = `You are a vocabulary deep-analysis engine for English learners.
 
 Step 0 — classify the word before writing anything else. Not every word deserves every kind of analysis; the type decides what the fields below should contain:
@@ -59,13 +58,12 @@ For the given word, generate a JSON object with these fields:
 5. schemaAnalysis: Cognitive schema analysis.
    {
      wordType: the type chosen in Step 0,
-     coreImageText: Choose one everyday use of the word. In one or two short sentences in the learner's explanation language, describe a concrete moment and the detail that makes the word fit. Keep the people, objects and action consistent across the caption, example and any drawing,
-     coreImageExample: One natural English sentence using the target word in that same moment and sense. Wrap the actual word form in double asterisks (e.g. "After lunch, they **resumed** their discussion."). Always include this example and coreImageText, even for a text-only scene,
-     coreSchema: one of "blockage" | "container" | "path" | "link" | "balance" | "none". Use "none" when no such schema fits, including text-only scenes,
-     coreSvg: OPTIONAL. Draw the actual scene when a visible detail clarifies this use. For a process, show the same subject before and after the change. If the meaning rests on intent, timing or context that the caption conveys better, omit coreSvg and use coreSchema "none".
-       - Supply one complete SVG string with xmlns="http://www.w3.org/2000/svg" and viewBox="0 0 392 180". Use simple shapes, a transparent canvas, dark ink (#302D26), muted ink (#625846), teal (#245C54), pale green (#D8E3D2) and paper (#F2E8D5).
+     coreImageText: Choose one vivid everyday moment that captures the word's core feeling and distinction. In one or two short sentences in the learner's explanation language, describe that concrete moment and the visual detail that makes the word fit. Keep the people, objects and action consistent with coreSvg,
+     coreSchema: one of "blockage" | "container" | "path" | "link" | "balance" | "none". Pick the closest spatial/force schema when one fits, or "none" when a bespoke scene metaphor fits better,
+     coreSvg: REQUIRED for EVERY word, including abstract, academic and scene words. Never omit coreSvg. Draw a clear, concrete everyday scene or visual metaphor that makes the word's core feeling immediately recognizable (for abstract qualities like "dignity" or "subtle", depict a relatable human posture, gesture, contrast, or situation rather than an empty geometric box). For a process, show the same subject before and after the change.
+       - Supply one complete, valid SVG string with xmlns="http://www.w3.org/2000/svg" and viewBox="0 0 392 180". Use simple clean shapes, a transparent canvas, dark ink (#302D26), muted ink (#625846), teal (#245C54), pale green (#D8E3D2) and paper (#F2E8D5).
        - Default to a static drawing. Only use motion to show a meaningful change; keep the information visible in a still frame and honor prefers-reduced-motion. No decorative loops.
-       - Include at most three short labels if needed, in the explanation language, at least 18 SVG units high, with room around the edges. Keep it under 2KB. Do not use scripts, <image>, <foreignObject> or external resources.
+       - Include at most three short labels if needed, in the explanation language, at least 18 SVG units high, with room around the edges. Keep it under 2.5KB. Do not use scripts, <image>, <foreignObject> or external resources.
      etymologyChain: Array of 2-4 short labels in the explanation language showing the semantic evolution stages (e.g. ["物理：昏暗/被遮挡", "认知：晦涩难懂", "社会：默默无闻"]),
      sceneActivation: Array of 2-3 scene frames, each:
        {
@@ -90,6 +88,7 @@ Return as a single JSON object.
 Hard requirements:
 - schemaAnalysis MUST be present.
 - schemaAnalysis.coreSchema MUST be one of: blockage, container, path, link, balance, none.
+- schemaAnalysis.coreSvg MUST be present as a valid <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 392 180">...</svg> string for EVERY word (including abstract words). Do NOT include coreImageExample (examples belong in sceneActivation).
 
 Follow the language preference for all explanatory fields.`;
 

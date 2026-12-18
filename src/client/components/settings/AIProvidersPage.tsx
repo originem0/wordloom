@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, Cpu, Loader2, PlayCircle, Zap } from "lucide-react";
+import { Activity, Cpu, Loader2, PlayCircle, Square, Zap } from "lucide-react";
 import { toast } from "sonner";
 import { ApiError, apiPost } from "@/client/lib/api";
+import { sessionFetch } from "@/client/lib/session";
 import { errorMessage, useI18n } from "@/client/lib/i18n";
+import { readSSE } from "@/shared/sse";
 import { Button } from "@/client/components/ui/button";
 import { Input } from "@/client/components/ui/input";
 import { Badge } from "@/client/components/ui/badge";
@@ -34,6 +36,8 @@ interface SlotModelState {
   models: string[];
   statuses: Record<string, ModelProbeStatus>;
   verified: boolean;
+  truncated?: boolean;
+  progress?: { done: number; total: number } | null;
 }
 
 const SLOTS: RelaySlot[] = ["gemini", "openai"];
@@ -43,9 +47,7 @@ const ROUTES = [
   { key: "deep", label: ["深度分析", "Deep Analysis"], subtitle: ["补充意象图、近义词对比和边界测试", "Add core images, word comparisons and boundary tests"], testTarget: "deepModel" },
   { key: "utility", label: ["辅助任务", "Utility"], subtitle: ["从文本中挑词并做简短整理", "Extract words and organise short text"], testTarget: "utilityModel" },
   // No probe of its own: it is tested as a cards call on this row's slot and model.
-  // `once` suppresses the fallback controls: expressions and conversation
-  // stay on the selected model, even when a conversation call is retried.
-  { key: "expressions", label: ["表达", "Expressions"], subtitle: ["表达库与对谈。留空的项沿用词卡路由", "Expressions and Conversation. Empty fields inherit the Cards route"], testTarget: "cardsModel", inherits: "cards", once: true },
+  { key: "expressions", label: ["表达", "Expressions"], subtitle: ["表达库与对谈。留空的项沿用词卡路由", "Expressions and Conversation. Empty fields inherit the Cards route"], testTarget: "cardsModel", inherits: "cards" },
 ] as const;
 
 const SLOT1_MODEL_DEFAULTS: Record<string, string> = {
@@ -56,11 +58,12 @@ const SLOT1_MODEL_DEFAULTS: Record<string, string> = {
   utility_model: "",
   utility_fallback_model: "",
   expressions_model: "",
+  expressions_fallback_model: "",
 };
 
 const RIME_DEFAULTS: Record<string, string> = { rime_model: "coda", rime_speaker: "astra", rime_speed: "1" };
 
-const EMPTY_SLOT_MODELS: SlotModelState = { models: [], statuses: {}, verified: false };
+const EMPTY_SLOT_MODELS: SlotModelState = { models: [], statuses: {}, verified: false, truncated: false, progress: null };
 
 function defaultProtocolFor(slot: RelaySlot): RelayProtocol {
   return slot;
@@ -86,7 +89,7 @@ function resolveRoute(
   const slot = (setting("provider") || "gemini") as RelaySlot;
   const protocol = protocolOf(slot);
   const model = setting(slot === "openai" ? "openai_model" : "model")
-    || (slot === "gemini" && protocol === "gemini" ? generalModel || "gemini-2.5-flash" : "");
+    || (protocol === "gemini" ? (slot === "gemini" ? generalModel || "gemini-2.5-flash" : "gemini-2.5-flash") : "");
   return { slot, protocol, model };
 }
 
@@ -97,6 +100,8 @@ function readModelList(result: unknown): {
   totalListed: number;
   filteredOut: number;
   verified: boolean;
+  truncated: boolean;
+  authAborted: boolean;
 } {
   const r = (result && typeof result === "object" ? result : {}) as Record<string, unknown>;
   const models = Array.isArray(r.models) ? r.models.filter((m): m is string => typeof m === "string") : [];
@@ -109,6 +114,8 @@ function readModelList(result: unknown): {
     totalListed: typeof r.totalListed === "number" ? r.totalListed : allModels.length,
     filteredOut: typeof r.filteredOut === "number" ? r.filteredOut : 0,
     verified: r.verified === true,
+    truncated: r.truncated === true,
+    authAborted: r.authAborted === true,
   };
 }
 
@@ -119,7 +126,7 @@ function readCachedSlotModels(slot: RelaySlot, baseUrl: string, protocol: RelayP
     if (!cached || cached.baseUrl !== baseUrl || cached.revision !== revision) return EMPTY_SLOT_MODELS;
     if (cached.protocol && cached.protocol !== protocol) return EMPTY_SLOT_MODELS;
     const parsed = readModelList(cached);
-    return { models: parsed.allModels, statuses: parsed.statuses, verified: parsed.verified };
+    return { models: parsed.allModels, statuses: parsed.statuses, verified: parsed.verified, truncated: parsed.truncated, progress: null };
   } catch {
     return EMPTY_SLOT_MODELS;
   }
@@ -217,7 +224,8 @@ export function AIProvidersPage() {
   });
 
   const [testingAll, setTestingAll] = useState(false);
-  const [testingSingle, setTestingSingle] = useState<string | null>(null);
+  const [testingRoutes, setTestingRoutes] = useState<Record<string, boolean>>({});
+  const verifyControllers = useRef<Record<RelaySlot, AbortController | null>>({ gemini: null, openai: null });
   const [saving, setSaving] = useState(false);
   const [manualInput, setManualInput] = useState<Record<string, boolean>>({});
   const [showAllCandidates, setShowAllCandidates] = useState<Record<string, boolean>>({});
@@ -285,15 +293,30 @@ export function AIProvidersPage() {
   );
 
   const setDraft = useCallback((key: string, value: string) => {
-    probeVersion.current++;
-    setRouteHealth({});
+    const isCosmeticOrRime = key.endsWith("_name") || key.startsWith("rime_");
+    if (!isCosmeticOrRime) {
+      probeVersion.current++;
+      setRouteHealth({});
+    }
     if (key === "gemini_base_url" || key === "gemini_api_key" || key === "gemini_protocol") {
+      verifyControllers.current.gemini?.abort();
+      verifyControllers.current.gemini = null;
       setSlotModels((prev) => ({ ...prev, gemini: EMPTY_SLOT_MODELS }));
     }
     if (key === "openai_base_url" || key === "openai_api_key" || key === "openai_protocol") {
+      verifyControllers.current.openai?.abort();
+      verifyControllers.current.openai = null;
       setSlotModels((prev) => ({ ...prev, openai: EMPTY_SLOT_MODELS }));
     }
     setDrafts((prev) => ({ ...prev, [key]: value }));
+  }, []);
+
+  useEffect(() => {
+    const ctrls = verifyControllers.current;
+    return () => {
+      ctrls.gemini?.abort();
+      ctrls.openai?.abort();
+    };
   }, []);
 
   const hasSavedKey = useCallback(
@@ -302,6 +325,11 @@ export function AIProvidersPage() {
   );
   const hasRimeKey = settings?.rime_api_key === "configured";
 
+  const stopVerify = useCallback((slot: RelaySlot) => {
+    verifyControllers.current[slot]?.abort();
+    verifyControllers.current[slot] = null;
+  }, []);
+
   // --- Fetch model list (fast) or SSE first-token liveness verification ---
   const probeSlotModels = useCallback(
     async (slot: RelaySlot, verify: boolean) => {
@@ -309,6 +337,23 @@ export function AIProvidersPage() {
       const protocol = protocolOf(slot);
       const baseUrl = draftValue(`${slot}_base_url`);
       const apiKey = (drafts[`${slot}_api_key`] ?? "").trim();
+      const existingModels = slotModels[slot].models;
+
+      // Pin currently selected models on this slot so large relays always test them first.
+      const priorityModels = [
+        ...new Set(
+          ROUTES.flatMap((route) => {
+            const resolved = resolveRoute(route, draftValue, protocolOf, settings?.general_model);
+            if (resolved.slot !== slot) return [];
+            const fallback = "once" in route ? "" : draftValue(slot === "openai" ? `${route.key}_openai_fallback_model` : `${route.key}_fallback_model`);
+            return [resolved.model, fallback].filter(Boolean);
+          }),
+        ),
+      ];
+
+      verifyControllers.current[slot]?.abort();
+      const controller = new AbortController();
+      verifyControllers.current[slot] = controller;
 
       setSlotBusy((prev) => ({ ...prev, [slot]: verify ? "verify" : "list" }));
       try {
@@ -320,9 +365,186 @@ export function AIProvidersPage() {
           verify,
         };
         if (apiKey) payload.apiKey = apiKey;
-        const existingModels = slotModels[slot].models;
         if (verify && existingModels.length > 0) {
-          payload.models = existingModels.slice(0, 80);
+          payload.models = existingModels.slice(0, 500);
+        }
+        if (verify && priorityModels.length > 0) {
+          payload.priorityModels = priorityModels.slice(0, 20);
+        }
+
+        const persistCache = (state: SlotModelState) => {
+          if (apiKey || baseUrl !== baseDraft[`${slot}_base_url`] || protocol !== baseDraft[`${slot}_protocol`]) return;
+          try {
+            sessionStorage.setItem(
+              `wordloom:ai-${slot}-models`,
+              JSON.stringify({
+                models: state.models,
+                allModels: state.models,
+                statuses: state.statuses,
+                verified: state.verified,
+                truncated: state.truncated ?? false,
+                baseUrl,
+                protocol,
+                revision: savedRevision,
+              }),
+            );
+          } catch { /* storage unavailable */ }
+        };
+
+        // Stream liveness probes over SSE so nginx's 60s timeout never cuts off
+        // a large relay and results light up model by model.
+        if (verify) {
+          const httpRes = await sessionFetch("/api/settings/test", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "text/event-stream, application/json",
+            },
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+          });
+          if (!httpRes.ok) {
+            const text = await httpRes.text().catch(() => "");
+            throw new ApiError(text || `Request failed: ${httpRes.status}`, httpRes.status);
+          }
+          const contentType = httpRes.headers.get("content-type") ?? "";
+          if (contentType.includes("text/event-stream") && httpRes.body) {
+            let fullModels = existingModels;
+            let liveStatuses: Record<string, ModelProbeStatus> = {};
+            let totalToProbe = 0;
+            let doneCount = 0;
+            let truncated = false;
+            let authAborted = false;
+            let finalRes: SettingTestResponse | null = null;
+
+            for await (const frame of readSSE(httpRes.body)) {
+              if (version !== probeVersion.current || controller.signal.aborted) break;
+              let packet: Record<string, unknown>;
+              try {
+                packet = JSON.parse(frame.data) as Record<string, unknown>;
+              } catch {
+                continue;
+              }
+              if (frame.event === "init") {
+                const initModels = Array.isArray(packet.allModels)
+                  ? packet.allModels.filter((m): m is string => typeof m === "string")
+                  : [];
+                fullModels = [...new Set([...existingModels, ...initModels])];
+                totalToProbe = Array.isArray(packet.toProbe) ? packet.toProbe.length : 0;
+                truncated = packet.truncated === true;
+                liveStatuses = {};
+                doneCount = 0;
+                setSlotModels((prev) => ({
+                  ...prev,
+                  [slot]: {
+                    models: fullModels,
+                    statuses: {},
+                    verified: true,
+                    truncated,
+                    progress: totalToProbe > 0 ? { done: 0, total: totalToProbe } : null,
+                  },
+                }));
+              } else if (frame.event === "probe" && typeof packet.model === "string" && packet.status && typeof packet.status === "object") {
+                const st = packet.status as ModelProbeStatus;
+                liveStatuses = { ...liveStatuses, [packet.model]: st };
+                doneCount += 1;
+                setSlotModels((prev) => ({
+                  ...prev,
+                  [slot]: {
+                    models: fullModels.length ? fullModels : prev[slot].models,
+                    statuses: { ...prev[slot].statuses, [packet.model as string]: st },
+                    verified: true,
+                    truncated,
+                    progress: totalToProbe > 0 ? { done: doneCount, total: totalToProbe } : null,
+                  },
+                }));
+              } else if (frame.event === "done") {
+                finalRes = packet as SettingTestResponse;
+              }
+            }
+
+            if (version !== probeVersion.current) return;
+            const label = relayName(slot);
+
+            if (finalRes && !finalRes.ok) {
+              toast.error(t(`${label} 测活失败：${settingTestError(finalRes)}`, `${label} failed: ${settingTestError(finalRes)}`));
+              return;
+            }
+
+            const parsed = finalRes ? readModelList(finalRes.result) : null;
+            const mergedModels = [...new Set([...existingModels, ...(parsed?.allModels ?? fullModels)])];
+            const mergedStatuses = { ...liveStatuses, ...(parsed?.statuses ?? {}) };
+            truncated = parsed?.truncated ?? truncated;
+            authAborted = parsed?.authAborted ?? false;
+            const nextState: SlotModelState = {
+              models: mergedModels,
+              statuses: mergedStatuses,
+              verified: true,
+              truncated,
+              progress: null,
+            };
+            setSlotModels((prev) => ({ ...prev, [slot]: nextState }));
+            persistCache(nextState);
+
+            const probedCount = Object.keys(mergedStatuses).length;
+            const verifiedCount = Object.values(mergedStatuses).filter((s) => s.ok).length;
+            if (authAborted) {
+              toast.error(t(`${label}：密钥鉴权失败，已中止剩余模型测活`, `${label}: authentication failed — stopped remaining probes`));
+            } else if (verifiedCount > 0) {
+              toast.success(
+                t(
+                  `${label}：流式测活完成，${verifiedCount} / ${probedCount} 个模型可用${mergedModels.length > probedCount ? `（共 ${mergedModels.length} 个均保留可选）` : ""}`,
+                  `${label}: ${verifiedCount} of ${probedCount} tested models live${mergedModels.length > probedCount ? ` (${mergedModels.length} kept selectable)` : ""}`,
+                ),
+              );
+            } else {
+              toast.error(
+                probedCount > 0
+                  ? t(`${label}：测试了 ${probedCount} 个模型均未返回首包，可检查协议或密钥`, `${label}: none of ${probedCount} tested models returned a first token`)
+                  : t(`${label}：没有可测试的模型`, `${label}: no models to test`),
+              );
+            }
+            return;
+          }
+
+          // Fallback: server/mock returned plain JSON for verify: true
+          const res = (await httpRes.json()) as SettingTestResponse;
+          if (version !== probeVersion.current) return;
+          const label = relayName(slot);
+          if (!res.ok) {
+            toast.error(t(`${label} 拉取失败：${settingTestError(res)}`, `${label} failed: ${settingTestError(res)}`));
+            return;
+          }
+          const parsed = readModelList(res.result);
+          const mergedModels = [...new Set([...existingModels, ...parsed.allModels])];
+          const nextState: SlotModelState = {
+            models: mergedModels,
+            statuses: parsed.statuses,
+            verified: true,
+            truncated: parsed.truncated,
+            progress: null,
+          };
+          setSlotModels((prev) => ({ ...prev, [slot]: nextState }));
+          persistCache(nextState);
+          const verifiedCount = parsed.models.length;
+          const probedCount = Object.keys(parsed.statuses).length;
+          if (parsed.authAborted) {
+            toast.error(t(`${label}：密钥鉴权失败，已中止剩余模型测活`, `${label}: authentication failed — stopped remaining probes`));
+          } else if (verifiedCount > 0) {
+            toast.success(
+              t(
+                `${label}：流式测活完成，${verifiedCount} / ${probedCount} 个模型可用（全部 ${mergedModels.length} 个均保留可选）`,
+                `${label}: ${verifiedCount} of ${probedCount} tested models live (${mergedModels.length} kept selectable)`,
+              ),
+            );
+          } else {
+            toast.error(
+              probedCount > 0
+                ? t(`${label}：测试了 ${probedCount} 个模型均未返回首包，可检查协议或密钥`, `${label}: none of ${probedCount} tested models returned a first token`)
+                : t(`${label}：没有可测试的模型`, `${label}: no models to test`),
+            );
+          }
+          return;
         }
 
         const res = await apiPost<SettingTestResponse>("/api/settings/test", payload);
@@ -335,72 +557,45 @@ export function AIProvidersPage() {
         const parsed = readModelList(res.result);
         const nextState: SlotModelState = {
           models: parsed.allModels,
-          statuses: verify ? parsed.statuses : {},
-          verified: verify,
+          statuses: {},
+          verified: false,
+          truncated: false,
+          progress: null,
         };
         setSlotModels((prev) => ({ ...prev, [slot]: nextState }));
+        persistCache(nextState);
 
-        if (!apiKey && baseUrl === baseDraft[`${slot}_base_url`] && protocol === baseDraft[`${slot}_protocol`]) {
-          try {
-            sessionStorage.setItem(
-              `wordloom:ai-${slot}-models`,
-              JSON.stringify({
-                models: parsed.allModels,
-                allModels: parsed.allModels,
-                statuses: nextState.statuses,
-                verified: verify,
-                baseUrl,
-                protocol,
-                revision: savedRevision,
-              }),
-            );
-          } catch { /* storage unavailable */ }
-        }
-
-        if (!verify) {
-          if (parsed.allModels.length > 0) {
-            const count = parsed.allModels.length;
-            toast.success(
-              parsed.filteredOut > 0
-                ? t(`${label}：已拉取 ${count} 个对话模型（已过滤 ${parsed.filteredOut} 个非对话模型）`, `${label}: loaded ${count} chat ${count === 1 ? "model" : "models"} (${parsed.filteredOut} non-chat filtered)`)
-                : t(`${label}：已拉取 ${count} 个模型`, `${label}: loaded ${count} ${count === 1 ? "model" : "models"}`),
-            );
-          } else {
-            toast.error(t(`${label}：已连接，但没有返回对话模型`, `${label}: connected, no chat models returned`));
-          }
-          return;
-        }
-
-        const verifiedCount = parsed.models.length;
-        const probedCount = Object.keys(parsed.statuses).length;
-        if (verifiedCount > 0) {
+        if (parsed.allModels.length > 0) {
+          const count = parsed.allModels.length;
           toast.success(
-            t(
-              `${label}：流式测活完成，${verifiedCount} / ${probedCount} 个模型可用（全部 ${parsed.allModels.length} 个均保留可选）`,
-              `${label}: ${verifiedCount} of ${probedCount} tested models live (${parsed.allModels.length} kept selectable)`,
-            ),
+            parsed.filteredOut > 0
+              ? t(`${label}：已拉取 ${count} 个对话模型（已过滤 ${parsed.filteredOut} 个非对话模型）`, `${label}: loaded ${count} chat ${count === 1 ? "model" : "models"} (${parsed.filteredOut} non-chat filtered)`)
+              : t(`${label}：已拉取 ${count} 个模型`, `${label}: loaded ${count} ${count === 1 ? "model" : "models"}`),
           );
         } else {
-          toast.error(
-            probedCount > 0
-              ? t(`${label}：测试了 ${probedCount} 个模型均未返回首包，可检查协议或密钥`, `${label}: none of ${probedCount} tested models returned a first token`)
-              : t(`${label}：没有可测试的模型`, `${label}: no models to test`),
-          );
+          toast.error(t(`${label}：已连接，但没有返回对话模型`, `${label}: connected, no chat models returned`));
         }
       } catch (e) {
+        if (controller.signal.aborted) {
+          setSlotModels((prev) => ({ ...prev, [slot]: { ...prev[slot], progress: null } }));
+          return;
+        }
         toast.error(errorMessage(e));
       } finally {
+        if (verifyControllers.current[slot] === controller) {
+          verifyControllers.current[slot] = null;
+        }
         setSlotBusy((prev) => ({ ...prev, [slot]: null }));
       }
     },
-    [baseDraft, draftValue, drafts, protocolOf, relayName, savedRevision, slotModels, t],
+    [baseDraft, draftValue, drafts, protocolOf, relayName, savedRevision, settings?.general_model, slotModels, t],
   );
 
   // --- Per-route test ---
   const testRoute = useCallback(async (routeKey: string, target: string, model: string, slot: RelaySlot) => {
     const version = probeVersion.current;
     const protocol = protocolOf(slot);
-    setTestingSingle(routeKey);
+    setTestingRoutes((prev) => ({ ...prev, [routeKey]: true }));
     try {
       const payload: Record<string, unknown> = {
         target,
@@ -435,7 +630,7 @@ export function AIProvidersPage() {
       setRouteHealth((prev) => ({ ...prev, [routeKey]: fail }));
       toast.error(errorMessage(e));
     } finally {
-      setTestingSingle(null);
+      setTestingRoutes((prev) => ({ ...prev, [routeKey]: false }));
     }
   }, [draftValue, drafts, protocolOf, t]);
 
@@ -599,9 +794,14 @@ export function AIProvidersPage() {
     const showRelayProtocolHint = proto === "gemini" && isCustomRelayUrl(baseUrl);
     const slotTitle = relayName(slot);
 
-    const modelsSummary = slotState.verified && Object.keys(slotState.statuses).length > 0
-      ? t(`${verifiedCount} / ${sorted.length} 可用`, `${verifiedCount} / ${sorted.length} live`)
-      : t(`已拉取 ${sorted.length} 个`, `${sorted.length} detected`);
+    const modelsSummary = slotState.progress
+      ? t(`正在测活 ${slotState.progress.done} / ${slotState.progress.total}…`, `Checking ${slotState.progress.done} / ${slotState.progress.total}…`)
+      : slotState.verified && Object.keys(slotState.statuses).length > 0
+        ? t(
+            `${verifiedCount} / ${Object.keys(slotState.statuses).length} 可用${sorted.length > Object.keys(slotState.statuses).length ? `（共 ${sorted.length} 个）` : ""}`,
+            `${verifiedCount} / ${Object.keys(slotState.statuses).length} live${sorted.length > Object.keys(slotState.statuses).length ? ` (${sorted.length} total)` : ""}`,
+          )
+        : t(`已拉取 ${sorted.length} 个`, `${sorted.length} detected`);
 
     const protocolLabel = proto === "openai"
       ? t("OpenAI 兼容", "OpenAI-compatible")
@@ -752,10 +952,19 @@ export function AIProvidersPage() {
             {busy === "list" ? <Loader2 className="size-3.5 animate-spin" /> : <Cpu className="size-3.5" />}
             {busy === "list" ? t("正在拉取…", "Fetching…") : t("拉取模型", "Fetch Models")}
           </Button>
-          <Button size="sm" variant="outline" onClick={() => probeSlotModels(slot, true)} disabled={busy !== null}>
-            {busy === "verify" ? <Loader2 className="size-3.5 animate-spin" /> : <Activity className="size-3.5" />}
-            {busy === "verify" ? t("正在流式测活…", "Checking…") : t("流式测活", "Stream Check")}
-          </Button>
+          {busy === "verify" ? (
+            <Button size="sm" variant="outline" onClick={() => stopVerify(slot)}>
+              <Square className="size-3.5" />
+              {slotState.progress
+                ? t(`停止测活 (${slotState.progress.done}/${slotState.progress.total})`, `Stop (${slotState.progress.done}/${slotState.progress.total})`)
+                : t("停止测活", "Stop Check")}
+            </Button>
+          ) : (
+            <Button size="sm" variant="outline" onClick={() => probeSlotModels(slot, true)} disabled={busy !== null}>
+              <Activity className="size-3.5" />
+              {t("流式测活", "Stream Check")}
+            </Button>
+          )}
         </div>
       </div>
     );
@@ -808,7 +1017,7 @@ export function AIProvidersPage() {
                 <button
                   type="button"
                   title={t(`测试${route.label[0]}`, `Test ${route.label[1]}`)}
-                  disabled={!model || testingSingle === route.key || testingAll}
+                  disabled={!model || Boolean(testingRoutes[route.key]) || testingAll}
                   onClick={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
@@ -816,7 +1025,7 @@ export function AIProvidersPage() {
                   }}
                   className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-40 transition-colors focus-visible:outline-2 focus-visible:outline-ring"
                 >
-                  {testingSingle === route.key ? <Loader2 className="size-3 animate-spin" /> : <Zap className="size-3" />}
+                  {testingRoutes[route.key] ? <Loader2 className="size-3 animate-spin" /> : <Zap className="size-3" />}
                 </button>
                 <StatusDot res={health} />
                 {healthLabel && (
@@ -857,18 +1066,14 @@ export function AIProvidersPage() {
                 undefined,
                 (slot === "gemini" && protocol === "gemini") || follows,
               )}
-              {"once" in route ? (
-                <div className="text-[11px] text-muted-foreground/60">{t("这条路由使用上面选定的模型，没有后备模型。", "This route uses the selected model without a fallback.")}</div>
-              ) : (
-                modelField(
-                  fallbackKey,
-                  t("后备模型", "Fallback Model"),
-                  t("可选", "Optional"),
-                  candidates,
-                  currentSlotState.statuses,
-                  t("主模型失败后尝试。", "Used when the primary model fails."),
-                  true,
-                )
+              {modelField(
+                fallbackKey,
+                t("后备模型", "Fallback Model"),
+                follows ? t("留空沿用词卡后备模型", "Leave empty to inherit Cards fallback") : t("可选", "Optional"),
+                candidates,
+                currentSlotState.statuses,
+                t("主模型失败或超时后自动切换。", "Used automatically when the primary model fails or times out."),
+                true,
               )}
             </div>
           </SettingRow>

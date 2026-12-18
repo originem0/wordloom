@@ -93,7 +93,10 @@ export function TurnView({ turn: stored, onTurnUpdated }: { turn: TalkTurn; onTu
   const { said, reply, coached, fix, rewrites = [], fresh = [], usedExpressions = [] } = turn;
   const wroteChinese = HAS_CHINESE.test(said);
   const hasNotes = !!(fix || rewrites.length > 0 || fresh.length > 0);
-  const intentHint = said.slice(0, EXPRESSION_LIMITS.intent);
+  // Only carry Chinese messages as an explicit recall cue (`intent`). For pure-English turns,
+  // leave `intent` unset so background annotation supplies a clean Chinese `aiIntent` instead
+  // of showing the learner's own rough English as the recall prompt later.
+  const intentHint = wroteChinese ? said.slice(0, EXPRESSION_LIMITS.intent) : undefined;
 
   const requestCoaching = () =>
     coach.mutate(turn.id, {
@@ -110,16 +113,25 @@ export function TurnView({ turn: stored, onTurnUpdated }: { turn: TalkTurn; onTu
 
       {usedExpressions.length > 0 && (
         <div className="flex flex-wrap justify-end gap-1.5" aria-label={t("自然用出的表达", "Expressions used spontaneously")}>
-          {usedExpressions.map((u) => (
-            <span
-              key={u.id}
-              className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-xs text-emerald-700 dark:text-emerald-300"
-            >
-              <Check className="size-3" aria-hidden="true" />
-              <span>{t("自然用出：", "Used naturally: ")}{u.focus || u.text}</span>
-              {u.counted && <span className="font-medium">{t("· 已推进", "· advanced")}</span>}
-            </span>
-          ))}
+          {usedExpressions.map((u) => {
+            const promoted = u.promoted ?? u.counted;
+            return (
+              <span
+                key={u.id}
+                className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-xs text-emerald-700 dark:text-emerald-300"
+              >
+                <Check className="size-3" aria-hidden="true" />
+                <span>{t("自然用出：", "Used naturally: ")}{u.focus || u.text}</span>
+                {u.graduated ? (
+                  <span className="font-medium">{t("· 已掌握", "· mastered")}</span>
+                ) : promoted ? (
+                  <span className="font-medium">{t("· 已推进", "· advanced")}</span>
+                ) : u.counted ? (
+                  <span className="opacity-80">{t("· 已记录", "· logged")}</span>
+                ) : null}
+              </span>
+            );
+          })}
         </div>
       )}
 

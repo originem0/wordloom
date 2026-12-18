@@ -152,25 +152,47 @@ describe("where a route's JSON call goes", () => {
 });
 
 // A page is waiting on this call behind a proxy that gives up at 60 s, so it
-// ignores the retry count, the fallback model and the stored timeout.
-describe("a JSON call is one attempt with its own deadline", () => {
-  it("is not retried and not handed to the fallback model, on the gateway", async () => {
+// keeps a 45 s total deadline and fails over once to the configured fallback
+// model on transient failure or primary timeout.
+describe("a JSON call's deadline and fallback model", () => {
+  it("fails over once to the fallback model on a transient gateway error, without extra retries", async () => {
     await configure(GATEWAY);
-    gateway.mockResolvedValue(new Response("upstream overloaded", { status: 503 }));
-    await expect(generateJson("expressions", CALL)).rejects.toThrow(/503/);
-    expect(gateway).toHaveBeenCalledTimes(1);
+    gateway
+      .mockResolvedValueOnce(new Response("upstream overloaded", { status: 503 }))
+      .mockResolvedValueOnce(chat('{"ok":true}'));
+    expect(await generateJson("expressions", CALL)).toEqual({ ok: true });
+    expect(gateway).toHaveBeenCalledTimes(2);
+    expect(sent(0).model).toBe("cards-m");
+    expect(sent(1).model).toBe("fallback-m");
   });
 
-  it("is not retried and not handed to the fallback model, on Gemini", async () => {
+  it("fails over once to the fallback model on Gemini when primary errors", async () => {
     await configure({ ...GEMINI, cards_fallback_model: "fallback-m", api_max_retries: "5" });
-    gemini.mockRejectedValue(new Error("503 UNAVAILABLE: overloaded"));
-    await expect(generateJson("expressions", CALL)).rejects.toThrow(/503/);
-    expect(gemini).toHaveBeenCalledTimes(1);
+    gemini
+      .mockRejectedValueOnce(new Error("503 UNAVAILABLE: overloaded"))
+      .mockResolvedValueOnce({ text: '{"ok":true}' });
+    expect(await generateJson("expressions", CALL)).toEqual({ ok: true });
+    expect(gemini).toHaveBeenCalledTimes(2);
+    expect(gemini.mock.calls[0][0].model).toBe("gemini-2.5-flash");
+    expect(gemini.mock.calls[1][0].model).toBe("fallback-m");
   });
 
-  it.each(["5000", "300000", ""])("gives up at 45 s when api_timeout_ms is %j", async (stored) => {
+  it("fails over to the fallback model after primary stalls past 25 s, within the 45 s total budget", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    await configure({ ...GATEWAY, api_timeout_ms: stored });
+    await configure(GATEWAY);
+    gateway.mockImplementationOnce(hang).mockResolvedValueOnce(chat('{"ok":true}'));
+    const pending = generateJson("expressions", CALL);
+    await vi.waitFor(() => expect(gateway).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(await pending).toEqual({ ok: true });
+    expect(gateway).toHaveBeenCalledTimes(2);
+    expect(sent(0).model).toBe("cards-m");
+    expect(sent(1).model).toBe("fallback-m");
+  });
+
+  it.each(["5000", "300000", ""])("gives up at 45 s when api_timeout_ms is %j (no fallback)", async (stored) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await configure({ ...GATEWAY, cards_openai_fallback_model: "", api_timeout_ms: stored });
     gateway.mockImplementation(hang);
     const rejection = expect(generateJson("expressions", CALL)).rejects.toThrow("timeout after 45000ms");
     await vi.waitFor(() => expect(gateway).toHaveBeenCalledTimes(1));
@@ -184,7 +206,7 @@ describe("a JSON call is one attempt with its own deadline", () => {
 
   it("spends the wait for a slot out of the same 45 s", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    await configure(GATEWAY);
+    await configure({ ...GATEWAY, cards_openai_fallback_model: "" });
     gateway.mockImplementation(hang);
     // Three run at a time, so a fourth queues until one of them gives up.
     const first = [1, 2, 3].map(() => generateJson("expressions", CALL).catch(() => "gave up"));
@@ -203,11 +225,11 @@ describe("a JSON call is one attempt with its own deadline", () => {
   });
 
   it("gives its slot back when it fails", async () => {
-    await configure(GATEWAY);
-    gateway.mockResolvedValue(new Response("no", { status: 500 }));
+    await configure({ ...GATEWAY, cards_openai_fallback_model: "" });
+    gateway.mockImplementation(async () => new Response("no", { status: 500 }));
     // Three run at a time: a slot that leaked would leave the fourth queued.
     for (let i = 0; i < 5; i++) await expect(generateJson("expressions", CALL)).rejects.toThrow();
-    gateway.mockResolvedValue(chat('{"ok":true}'));
+    gateway.mockImplementation(async () => chat('{"ok":true}'));
     expect(await generateJson("expressions", CALL)).toEqual({ ok: true });
   });
 
@@ -275,7 +297,7 @@ describe("the expression library on the real channel", () => {
 
     const retry = await post(`/api/expressions/${detail.id}/annotate`);
     expect(retry.status).toBe(502);
-    expect(await retry.json()).toEqual({ error: "Annotation failed", code: "ANNOTATE_FAILED" });
+    expect(await retry.json()).toEqual({ error: "Annotation failed", code: "ANNOTATE_FAILED", reason: "not configured" });
     expect(gateway).not.toHaveBeenCalled();
     expect(gemini).not.toHaveBeenCalled();
     expect(await stored(detail.id)).toMatchObject({ text: `I'm kind of ${MARKER}.`, gloss: null });

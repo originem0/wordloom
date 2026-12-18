@@ -47,16 +47,29 @@ export function sceneOf(e: Entry): SceneResponse | null {
 
 /** Up to three active, non-graduated entries that are due, longest overdue first. */
 export function tryItems(library: Entry[], now: number, exclude: Set<number>): TryItem[] {
+  return tryBatch(library, now, exclude).items;
+}
+
+/** Up to three due entries plus the total remaining due count (excluding `exclude`). */
+export function tryBatch(
+  library: Entry[],
+  now: number,
+  exclude: Set<number>,
+): { items: TryItem[]; totalDue: number } {
   const due = testableAt(library, now).filter((e) => !exclude.has(e.row.id));
-  return due.slice(0, 3).map((e) => {
+  const items = due.slice(0, 3).map((e) => {
     const intent = e.row.intent ?? "";
-    const prompt = e.row.intent || e.row.aiIntent || e.row.nextScene || e.row.text;
-    const cue: TryItem["cue"] = e.row.intent || e.row.aiIntent ? "need" : "none";
+    const scene = e.row.nextScene ?? null;
+    // Never fall back to raw English e.row.text as the recall prompt — an
+    // unannotated entry has no cue yet and the UI offers one-click generation.
+    const prompt = scene || intent || e.row.aiIntent || "";
+    const cue: TryItem["cue"] = intent || e.row.aiIntent || scene ? "need" : "none";
     return {
       id: e.row.id,
       ...(e.row.targetVersion && { targetVersion: e.row.targetVersion }),
       prompt,
       cue,
+      scene,
       intent,
       aiIntent: e.row.aiIntent,
       text: e.row.text,
@@ -67,6 +80,7 @@ export function tryItems(library: Entry[], now: number, exclude: Set<number>): T
       hasScene: sceneOf(e) != null,
     };
   });
+  return { items, totalDue: due.length };
 }
 
 export interface Attempt {

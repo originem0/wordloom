@@ -57,6 +57,7 @@ export async function annotate(input: { text: string; focus: string | null; text
       ...(input.textBefore ? { before: input.textBefore } : {}),
     }),
     label: "expressions.annotate",
+    retryFast: true,
   });
   const { data } = annotationSchema.safeParse(raw);
   const lines = (data?.gloss ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);

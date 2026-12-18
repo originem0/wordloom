@@ -442,7 +442,7 @@ describe("帮我挑", () => {
     await waitFor(() => expect(writes).toHaveLength(3));
     expect(await screen.findByRole("checkbox", { name: /it hit me/ })).not.toBeChecked();
     expect(screen.queryByText("已收下")).toBeNull();
-    expect(screen.getAllByRole("checkbox")).toHaveLength(1);
+    expect(screen.queryByRole("checkbox", { name: /it dawned on me/ })).toBeNull();
   });
 
   it("goes away with the paste when the box is saved as a whole", async () => {
@@ -454,7 +454,7 @@ describe("帮我挑", () => {
     keep();
     await waitFor(() => expect(onSaved).toHaveBeenCalled());
     expect(box).toHaveValue("");
-    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: /it hit me/ })).toBeNull();
   });
 
   it("goes away when the box is edited, or with 关掉", async () => {
@@ -464,13 +464,22 @@ describe("帮我挑", () => {
     choose();
     await screen.findByRole("checkbox", { name: /it hit me/ });
     type(box, `${CHAT} more`);
-    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: /it hit me/ })).toBeNull();
 
     choose();
     await screen.findByRole("checkbox", { name: /it hit me/ });
     fireEvent.click(screen.getByRole("button", { name: "关掉" }));
-    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: /it hit me/ })).toBeNull();
     expect(box).toHaveValue(`${CHAT} more`);
+  });
+
+  it("saves directly into active practice when 同时加入练习 is checked", async () => {
+    const { box, onSaved } = renderBox();
+    fireEvent.click(screen.getByRole("checkbox", { name: "同时加入练习" }));
+    type(box, "Let's play it by ear.");
+    keep();
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(1));
+    expect(writes[0].body).toEqual({ text: "Let's play it by ear.", status: "active" });
   });
 });
 

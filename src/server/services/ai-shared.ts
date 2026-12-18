@@ -185,7 +185,7 @@ export async function retryWithBackoff<T>(
       if (isTimeout && !retryOnTimeout) throw error;
       // Only retry on transient errors (including mid-stream `terminated` disconnects)
       const shouldRetry =
-        /502|503|overloaded|429|rate.limit|UNAVAILABLE|network|timeout|fetch|ECONNRESET|terminated|socket|SSL|TLS|eof|abort|getoxsrf/i.test(
+        /502|503|504|524|overloaded|429|rate.limit|UNAVAILABLE|network|timeout|fetch|ECONNRESET|terminated|socket|SSL|TLS|eof|abort|getoxsrf|stream ended early/i.test(
           msg,
         );
       // Never retry on quota/billing/auth errors
@@ -330,12 +330,16 @@ export interface StreamCall extends JsonCall {
 
 // The request waiting on this sits behind a reverse proxy, and nginx gives up
 // after 60 s by default. This leaves room for the server to answer cleanly
-// instead of the proxy cutting the connection in half.
+// instead of the proxy cutting the connection in half. When a fallback model
+// is configured, the primary gets a bounded first slice so the fallback still
+// has room to answer inside the same 45 s budget.
 const JSON_CALL_TIMEOUT_MS = 45_000;
+const DIRECT_PRIMARY_SLICE_MS = 25_000;
 
 interface DirectCall {
   semaphore: Semaphore;
   modelKeys: string[];
+  fallbackKeys?: string[];
   defaultModel: string;
   label: string;
   run: (model: string, signal: AbortSignal) => Promise<string>;
@@ -344,10 +348,14 @@ interface DirectCall {
   canRetry?: () => boolean;
 }
 
-/** A shared slot and deadline for JSON and streaming calls. */
+/** A shared slot and deadline for JSON and streaming calls, with optional
+ *  failover to a configured fallback model before any output has streamed. */
 export async function runTextCall(opts: DirectCall): Promise<string> {
   const model = (await getFirstSetting(opts.modelKeys)) || opts.defaultModel;
   if (!model) throw new Error(`No model configured for ${opts.label}. Set it in AI Providers.`);
+  const rawFallback = opts.fallbackKeys?.length ? (await getFirstSetting(opts.fallbackKeys)).trim() : "";
+  const fallback = rawFallback && rawFallback !== model ? rawFallback : null;
+
   // The wait for a slot runs on the same clock as the call. Taken before the
   // clock started, a call queued behind a batch of cards could hold its
   // request for the queue's 30 s and then for the full 45 s on top.
@@ -355,17 +363,48 @@ export async function runTextCall(opts: DirectCall): Promise<string> {
     await acquireSemaphore(opts.semaphore);
     try {
       signal.throwIfAborted();
-      const started = Date.now();
-      try {
-        return await opts.run(model, signal);
-      } catch (err) {
+      const isPermanent = (err: unknown) => {
         const message = err instanceof Error ? err.message : "";
-        // An immediate transport failure can be retried once on the same
-        // clock. Auth, quota, validation, and an already visible stream cannot.
-        const transient = /\b(?:429|502|503|504)\b|network|fetch|ECONNRESET|socket|eof/i.test(message);
-        const permanent = err instanceof SyntaxError || /quota|billing|exceeded|insufficient|unauthorized|forbidden|invalid.api.key/i.test(message);
-        if (!opts.retryFast || signal.aborted || Date.now() - started >= 5000 || !transient || permanent || opts.canRetry?.() === false) throw err;
-        return await opts.run(model, signal);
+        return (
+          err instanceof SyntaxError
+          || /\bHTTP 40[013]\b/.test(message)
+          || /quota|billing|exceeded|insufficient|unauthorized|forbidden|invalid.api.key/i.test(message)
+        );
+      };
+      const isTransient = (err: unknown) => {
+        const message = err instanceof Error ? err.message : "";
+        return /\b(?:404|408|429|500|502|503|504|520|522|524)\b|timeout|network|fetch|ECONNRESET|terminated|socket|eof|stream failed|ended early|Missing reply|no channel|unavailable|overloaded/i.test(message);
+      };
+
+      if (!fallback) {
+        const started = Date.now();
+        try {
+          return await opts.run(model, signal);
+        } catch (err) {
+          if (
+            !opts.retryFast
+            || signal.aborted
+            || Date.now() - started >= 5000
+            || !isTransient(err)
+            || isPermanent(err)
+            || opts.canRetry?.() === false
+          ) {
+            throw err;
+          }
+          return await opts.run(model, signal);
+        }
+      }
+
+      try {
+        // Cap the primary model so a stalled relay still leaves room for the fallback model.
+        return await withTimeout((primarySignal) => opts.run(model, primarySignal), DIRECT_PRIMARY_SLICE_MS, signal);
+      } catch (primaryErr) {
+        // Never fail over if the outer deadline/caller aborted, output has already streamed,
+        // or the failure is permanent / non-transient.
+        if (opts.signal?.aborted || signal.aborted || opts.canRetry?.() === false) throw primaryErr;
+        if (isPermanent(primaryErr) || !isTransient(primaryErr)) throw primaryErr;
+        console.warn(`${opts.label}: primary model ${model} failed (${failureReason(primaryErr)}), trying fallback ${fallback}`);
+        return await opts.run(fallback, signal);
       }
     } finally {
       opts.semaphore.release();

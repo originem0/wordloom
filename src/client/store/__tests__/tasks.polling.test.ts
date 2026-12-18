@@ -191,3 +191,64 @@ describe("reset at sign-out", () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 });
+
+describe("persistent deep analysis and annotation tasks", () => {
+  it("tracks deep analysis globally, polls to completion, and reports failure via toast", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/cards/42/deep?async=1") return json({ jobId: "deep-42" }, 202);
+        if (url === "/api/jobs/deep-42") return json({ id: "deep-42", status: "failed", error: "timeout after 45000ms" });
+        throw new Error(`unexpected fetch ${url}`);
+      }),
+    );
+
+    const pending = useTaskStore.getState().submitDeep(42, { word: "dignity" }).catch((err) => err);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const err = await pending;
+    expect(err).toBeInstanceOf(Error);
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("dignity"));
+    expect(useTaskStore.getState().tasks[0]).toMatchObject({ kind: "deep", cardId: 42, status: "failed" });
+  });
+
+  it("auto-attaches to deepBatchJobId when card generation creates new cards", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/cards/generate?async=1") return json({ jobId: "cards-1" }, 202);
+        if (url === "/api/jobs/cards-1") {
+          return json({ id: "cards-1", status: "done", result: { success: [10], existing: [], failed: [], deepBatchJobId: "batch-1" } });
+        }
+        if (url === "/api/jobs/batch-1") {
+          return json({ id: "batch-1", status: "done", result: { done: 1, total: 1, fail: 0 } });
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      }),
+    );
+
+    useTaskStore.getState().submitCards(["dignity"]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const batch = useTaskStore.getState().tasks.find((t) => t.kind === "deep-batch");
+    expect(batch).toMatchObject({ jobId: "batch-1", status: "done", batchProgress: { done: 1, total: 1, fail: 0 } });
+  });
+
+  it("toasts expression annotation failures even when no component is listening", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/expressions/51/annotate?join=1") {
+          return json({ error: "Annotation failed", code: "ANNOTATE_FAILED", reason: "timeout" }, 502);
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      }),
+    );
+
+    const err = await useTaskStore
+      .getState()
+      .submitAnnotate(51, { label: "put energy into", join: true })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("超时"));
+    expect(useTaskStore.getState().tasks[0]).toMatchObject({ kind: "annotate", expressionId: 51, status: "failed" });
+  });
+});

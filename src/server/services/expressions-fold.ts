@@ -4,9 +4,14 @@
 // migration and re-judges the whole history at once.
 
 const DAY = 86_400_000;
-// Spacing intervals (days) after each independent promotion; 4 promotions graduate.
-const INTERVAL_DAYS = [1, 3, 7, 21];
-const GRADUATED = INTERVAL_DAYS.length;
+// Spacing intervals (days) between independent promotions:
+//   0 → 1 immediately on activation (+1d)
+//   1 → 2 after +1d (+3d)
+//   2 → 3 after +3d (+7d)
+//   3 → 4 after +7d → graduated (auto-exits practice queue, dueAt = Infinity).
+export const INTERVAL_DAYS = [1, 3, 7] as const;
+export const GRADUATED_LEVEL = INTERVAL_DAYS.length + 1;
+const GRADUATED = GRADUATED_LEVEL;
 
 export interface TimelineRow {
   id: number;

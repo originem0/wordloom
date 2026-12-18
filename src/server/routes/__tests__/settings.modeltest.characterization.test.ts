@@ -19,8 +19,10 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
+type FetchLike = (url: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
 function upstream(body: unknown, status = 200) {
-  const fn = vi.fn(async () => new Response(JSON.stringify(body), { status }));
+  const fn = vi.fn<FetchLike>(async () => new Response(JSON.stringify(body), { status }));
   globalThis.fetch = fn as unknown as typeof fetch;
   return fn;
 }
@@ -64,13 +66,24 @@ describe("Gemini listModels", () => {
 });
 
 describe("Gemini model probes", () => {
-  it("utilityModel passes on a text reply", async () => {
-    upstream(geminiText("pong"));
-    expect((await run({ target: "utilityModel", ...gemini, model: "g" })).ok).toBe(true);
+  it("utilityModel passes on a JSON word array and strips leading models/ prefix from the URL", async () => {
+    const fn = upstream(geminiText('["vibrant","lingered","tranquil"]'));
+    expect((await run({ target: "utilityModel", ...gemini, model: "models/gemini-2.5-flash" })).ok).toBe(true);
+    expect(String(fn.mock.calls[0][0])).toContain("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse");
+    expect(String(fn.mock.calls[0][0])).not.toContain("models%2F");
   });
 
-  it("deepModel passes on a complete deep structure", async () => {
-    upstream(geminiText('{"schemaAnalysis":{"coreSchema":"path"},"familyComparison":[],"boundaryTests":[]}'));
+  it("deepModel passes on a complete deep structure and ignores thought parts", async () => {
+    upstream({
+      candidates: [{
+        content: {
+          parts: [
+            { text: '{"fake": "thinking scratchpad"}', thought: true },
+            { text: '{"schemaAnalysis":{"coreSchema":"path"},"familyComparison":[],"boundaryTests":[]}' },
+          ],
+        },
+      }],
+    });
     expect((await run({ target: "deepModel", ...gemini, model: "g" })).ok).toBe(true);
   });
 
@@ -85,6 +98,25 @@ describe("Gemini model probes", () => {
     upstream(geminiText("null"));
     expect((await run({ target: "deepModel", ...gemini, model: "g" })).ok).toBe(false);
   });
+
+  it("listModels with verify strips leading models/ prefix when probing Gemini models", async () => {
+    const seenUrls: string[] = [];
+    const mock = vi.fn(async (url: string | URL | Request) => {
+      const s = String(url);
+      seenUrls.push(s);
+      if (s.endsWith("/models")) {
+        return new Response(JSON.stringify({ models: [{ name: "models/gemini-2.5-flash" }] }), { status: 200 });
+      }
+      const sse = 'data: {"candidates":[{"content":{"parts":[{"text":"thinking","thought":true}]}}]}\n\n';
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    });
+    globalThis.fetch = mock as unknown as typeof fetch;
+    const body = await run({ target: "listModels", ...gemini, verify: true });
+    expect(body.ok).toBe(true);
+    expect(body.result).toMatchObject({ models: ["models/gemini-2.5-flash"], verified: true });
+    expect(seenUrls[1]).toContain("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse");
+    expect(seenUrls[1]).not.toContain("models%2F");
+  });
 });
 
 describe("OpenAI-compatible probes", () => {
@@ -93,6 +125,16 @@ describe("OpenAI-compatible probes", () => {
     const body = await run({ target: "openaiListModels", baseUrl: openai.baseUrl, apiKey: "k" });
     expect(body.ok).toBe(true);
     expect(body.result).toMatchObject({ modelCount: 2, models: ["gpt-a", "gpt-b"], totalListed: 2 });
+  });
+
+  it("openaiListModels supports versioned non-/v1 base URLs (/v3, /v4, /v1beta/openai)", async () => {
+    const fn = upstream({ data: [{ id: "glm-4.5" }] });
+    await run({ target: "openaiListModels", baseUrl: "https://open.bigmodel.cn/api/paas/v4", apiKey: "k" });
+    expect(String(fn.mock.calls[0][0])).toBe("https://open.bigmodel.cn/api/paas/v4/models");
+
+    fn.mockClear();
+    await run({ target: "openaiListModels", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", apiKey: "k" });
+    expect(String(fn.mock.calls[0][0])).toBe("https://generativelanguage.googleapis.com/v1beta/openai/models");
   });
 
   it("openaiListModels surfaces the upstream error message", async () => {
@@ -109,10 +151,10 @@ describe("OpenAI-compatible probes", () => {
   });
 
   it("a model probe echoes a sample of the reply", async () => {
-    upstream(chat("pong from the model"));
+    upstream(chat('["vibrant","tranquil"]'));
     const body = await run({ target: "utilityModel", ...openai });
     expect(body.ok).toBe(true);
-    expect(body.result).toEqual({ sample: "pong from the model" });
+    expect(body.result).toEqual({ sample: '["vibrant","tranquil"]' });
   });
 
   it("a model probe reports an empty reply", async () => {
@@ -185,5 +227,57 @@ describe("OpenAI-compatible probes", () => {
   it("a model probe falls back to the HTTP status when the error body has no message", async () => {
     upstream({}, 503);
     expect((await run({ target: "utilityModel", ...openai })).error?.message).toMatch(/^HTTP 503/);
+  });
+
+  it("verify streams init/probe/done SSE events, prioritizes selected models, and distinguishes 503 overload from no_channel", async () => {
+    const probedOrder: string[] = [];
+    const mock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+      probedOrder.push(req.model ?? "");
+      if (req.model === "zzz-pinned") {
+        return new Response('data: {"choices":[{"delta":{"content":"OK"}}]}\n\n', {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: "Service temporarily overloaded" } }), { status: 503 });
+    });
+    globalThis.fetch = mock as unknown as typeof fetch;
+
+    const app = new Hono();
+    app.route("/settings", settingRoutes);
+    const res = await app.request("/settings/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify({
+        target: "openaiListModels",
+        baseUrl: openai.baseUrl,
+        apiKey: "k",
+        verify: true,
+        models: ["aaa-busy", "zzz-pinned"],
+        priorityModels: ["zzz-pinned"],
+      }),
+    });
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    expect(res.headers.get("x-accel-buffering")).toBe("no");
+    const sseText = await res.text();
+    expect(sseText).toContain("event: init");
+    expect(sseText).toContain("event: probe");
+    expect(sseText).toContain("event: done");
+    expect(probedOrder[0]).toBe("zzz-pinned");
+    // Transient 503 overload without a channel error must be "error", not "no_channel".
+    expect(sseText).toContain('"model":"aaa-busy"');
+    expect(sseText).toContain('"reason":"error"');
+  });
+
+  it("verify short-circuits remaining model probes after an auth failure", async () => {
+    const mock = vi.fn(async () => new Response(JSON.stringify({ error: { message: "Invalid API key" } }), { status: 401 }));
+    globalThis.fetch = mock as unknown as typeof fetch;
+    const models = Array.from({ length: 20 }, (_, i) => `model-${i}`);
+    const body = await run({ target: "openaiListModels", baseUrl: openai.baseUrl, apiKey: "bad", verify: true, models });
+    expect(body.ok).toBe(true);
+    expect(body.result).toMatchObject({ authAborted: true, modelCount: 0 });
+    // Concurrency is 4, so stopping on auth must prevent probing all 20 models.
+    expect(mock.mock.calls.length).toBeLessThan(models.length);
   });
 });

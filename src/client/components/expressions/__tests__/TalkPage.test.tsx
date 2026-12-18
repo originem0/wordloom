@@ -227,7 +227,7 @@ describe("TalkPage v4", () => {
     expect(box()).toHaveValue("");
   });
 
-  it("carries due expressions via Focus Deck into a new thread", async () => {
+  it("carries due expressions via Focus Deck into a new thread and excludes graduated expressions", async () => {
     server.expressions = [
       {
         id: 10, status: "active", masked: false, text: "Let's play it by ear.", focus: "play it by ear",
@@ -235,8 +235,17 @@ describe("TalkPage v4", () => {
         occurredAt: D20, createdAt: D20, updatedAt: D20, level: 1, dueAt: D20, due: true,
         snoozedUntil: null, produced: false, graduated: false, queued: false,
       },
+      {
+        id: 11, status: "active", masked: false, text: "Already mastered idiom.", focus: "mastered idiom",
+        intent: "已掌握的表达", intentBy: "self", aiIntent: null, sourceType: "chat", sourceTitle: null,
+        occurredAt: D20, createdAt: D20, updatedAt: D20, level: 4, dueAt: null, due: false,
+        snoozedUntil: null, produced: true, graduated: true, queued: false,
+      },
     ];
     await openNew();
+    click("挑选表达");
+    expect(screen.queryByText("Already mastered idiom.")).toBeNull();
+    click("完成挑选");
     click("带入到期表达");
     expect(screen.getByText("见机行事")).toBeInTheDocument();
     say("Let's talk about plans.");

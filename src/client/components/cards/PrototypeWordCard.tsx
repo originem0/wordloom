@@ -196,7 +196,7 @@ function ElapsedSeconds() {
 
 export function PrototypeWordCard({ card, onClose }: { card: Card; onClose?: () => void }) {
   const { t } = useI18n();
-  const generateDeep = useGenerateDeep();
+  const generateDeep = useGenerateDeep(card.id, card.word);
   const compact = useCompactCard();
   const setCardInput = useReadingStore((s) => s.setCardInput);
   // null until the reader or a first answer decides; see the family section.
@@ -253,6 +253,21 @@ export function PrototypeWordCard({ card, onClose }: { card: Card; onClose?: () 
             {/* Leads to the capture box with this word as the focus. Nothing is
                 saved until the admin presses 收下 there. */}
             <AdminOnly>
+              {!missingDeep && (
+                <button
+                  type="button"
+                  className="word-save-btn"
+                  disabled={generateDeep.isPending}
+                  title={t("重新生成深度分析与核心意象图", "Regenerate deep analysis and core visual")}
+                  onClick={() => generateDeep.mutate(card.id, { force: true })}
+                >
+                  {generateDeep.isPending
+                    ? t("生成中…", "Generating…")
+                    : !schema?.coreSvg
+                      ? t("补图", "Add visual")
+                      : t("重生成", "Regenerate")}
+                </button>
+              )}
               <Link className="word-save-btn" title={t("收进表达库", "Save to expressions")} to={`/#focus=${encodeURIComponent(deepCard.word)}`}>
                 {t("收", "Save")}
               </Link>

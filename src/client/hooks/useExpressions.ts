@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { ApiError, apiFetch, apiResponse } from "@/client/lib/api";
+import { useTaskStore } from "@/client/store/tasks";
 import { readSSE } from "@/shared/sse";
 import type {
-  AttemptRequest, AttemptResponse, CaptureRequest, EncounterRequest, ExpressionDetail, ExpressionListResponse, ExpressionPatch,
+  AttemptRequest, AttemptResponse, BatchStatusRequest, BatchStatusResponse, CaptureRequest, EncounterRequest, ExpressionDetail, ExpressionListResponse, ExpressionPatch,
   OverturnRequest, PassageNoteChange, PickResponse, PracticeRequest, PracticeResponse, SceneResponse, StatsResponse,
   TalkFocusExpression, TalkFocusRequest, TalkListResponse, TalkRequest, TalkReview, TalkThreadResponse, TalkTurn,
   TryResponse,
@@ -72,9 +73,68 @@ export const useMetAgain = () =>
   useWrite(({ id, ...body }: EncounterRequest & { id: number }) => send("POST", `/${id}/encounters`, body));
 export const usePatchExpression = () =>
   useWrite(({ id, ...patch }: ExpressionPatch & { id: number }) => send("PATCH", `/${id}`, patch));
+export const useBatchStatus = () =>
+  useAct((body: BatchStatusRequest) => send<BatchStatusResponse>("POST", "/batch-status", body));
 export const useWritePassageNote = () =>
   useWrite(({ id, ...change }: PassageNoteChange & { id: number }) => send("PATCH", `/${id}/passage-notes`, change));
-export const useAnnotate = () => useWrite((id: number) => send("POST", `/${id}/annotate`));
+
+export function useAnnotate(expressionId?: number, label?: string) {
+  const qc = useQueryClient();
+  // Task state lives in useTaskStore so closing the dialog or switching entries
+  // never kills the pending status or drops the failure toast.
+  const task = useTaskStore((s) =>
+    expressionId != null
+      ? s.tasks.find((t) => t.kind === "annotate" && t.expressionId === expressionId)
+      : s.tasks.find((t) => t.kind === "annotate" && t.status === "running"),
+  );
+
+  const mutateAsync = useCallback(
+    (id: number, opts?: { label?: string; silentSuccess?: boolean }) =>
+      useTaskStore.getState().submitAnnotate(id, {
+        label: opts?.label ?? (id === expressionId ? label : undefined),
+        silentSuccess: opts?.silentSuccess,
+        qc,
+      }),
+    [expressionId, label, qc],
+  );
+
+  const mutate = useCallback(
+    (
+      id: number,
+      callbacks?: {
+        label?: string;
+        silentSuccess?: boolean;
+        onSuccess?: (detail: ExpressionDetail) => void;
+        onError?: (err: Error) => void;
+        onSettled?: () => void;
+      },
+    ) => {
+      void mutateAsync(id, { label: callbacks?.label, silentSuccess: callbacks?.silentSuccess }).then(
+        (detail) => {
+          callbacks?.onSuccess?.(detail);
+          callbacks?.onSettled?.();
+        },
+        (err) => {
+          callbacks?.onError?.(err instanceof Error ? err : new Error(String(err)));
+          callbacks?.onSettled?.();
+        },
+      );
+    },
+    [mutateAsync],
+  );
+
+  const isPending = task?.status === "running";
+  const isError = task?.status === "failed";
+  const error = isError ? (task.errorCause ?? new Error(task.error ?? "Annotation failed")) : null;
+
+  return {
+    mutate,
+    mutateAsync,
+    isPending,
+    isError,
+    error,
+  };
+}
 
 export function useDeleteExpression() {
   const qc = useQueryClient();
@@ -176,30 +236,33 @@ export const useTalkThread = () => useMutation({ mutationFn: (thread: number) =>
 export const useTry = () =>
   useMutation({ mutationFn: (exclude: number[]) => read<TryResponse>(`/try${exclude.length ? `?exclude=${exclude.join(",")}` : ""}`), gcTime: 0 });
 
-const GLOSS_TRIES = 3;
-const GLOSS_WAIT_MS = 3000;
-
 /**
- * A fresh entry gets its gloss after the response has gone out, and nothing
- * tells the page when. Look again a few times, a few seconds apart, then leave
- * it to the 补注 button. Returns the id being watched and how to start a watch.
+ * Tracks expression annotations in the global task store. Attaching via
+ * POST /:id/annotate joins the server's in-flight background annotation
+ * without duplicating the model call, keeps status alive across dialog close
+ * and navigation, and always surfaces a toast if annotation fails.
  */
 export function useGlossWatch() {
   const qc = useQueryClient();
-  const [id, setId] = useState<number | null>(null);
-  useEffect(() => {
-    if (id === null) return;
-    let tries = 0;
-    const timer = setInterval(async () => {
-      if (signedOut(qc)) return clearInterval(timer);
-      if (++tries >= GLOSS_TRIES) clearInterval(timer);
-      const detail = await qc
-        .fetchQuery({ queryKey: [...EXPRESSIONS_KEY, id], queryFn: () => fetchDetail(id), staleTime: 0 })
-        .catch(() => null);
-      // A newer entry may have taken this one's place: end only this watch.
-      if (detail?.annotated || tries >= GLOSS_TRIES) setId((current) => (current === id ? null : current));
-    }, GLOSS_WAIT_MS);
-    return () => clearInterval(timer);
-  }, [id, qc]);
-  return [id, setId] as const;
+  const runningIds = useTaskStore((s) => {
+    let ids = "";
+    for (const t of s.tasks) {
+      if (t.kind === "annotate" && t.status === "running" && t.expressionId != null) {
+        ids += `${t.expressionId},`;
+      }
+    }
+    return ids;
+  });
+  const watching = new Set(runningIds ? runningIds.slice(0, -1).split(",").map(Number) : []);
+  const watch = useCallback(
+    (id: number, label?: string) => {
+      const cached = qc.getQueryData<ExpressionDetail>([...EXPRESSIONS_KEY, id]);
+      const resolvedLabel = label ?? (cached ? (cached.focus || cached.text) : undefined);
+      void useTaskStore.getState().submitAnnotate(id, { label: resolvedLabel, silentSuccess: true, join: true, qc }).catch(() => {
+        // Failure is already recorded on the task and toasted by useTaskStore.
+      });
+    },
+    [qc],
+  );
+  return [watching, watch] as const;
 }

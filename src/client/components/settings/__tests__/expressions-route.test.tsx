@@ -78,14 +78,12 @@ describe("the Expressions route", () => {
     expect(written).toEqual({ cards_openai_model: "deepseek-reasoner" });
   });
 
-  // Its calls are made once, inside the request that waits for them: there is
-  // no second model to fall back to, so the row must not offer to set one.
-  it("has no fallback model to set, and saves none", async () => {
+  // Expressions supports its own fallback model (or inherits Cards' fallback when empty).
+  it("exposes a fallback model control and only saves edited settings", async () => {
     renderPage(CARDS_ON_A_GATEWAY);
     const details = (label: string) => within(screen.getByText(label).closest("details")!);
     expect(details("Cards").getByText("Fallback Model")).toBeInTheDocument();
-    expect(details("Expressions").queryByText("Fallback Model")).toBeNull();
-    expect(details("Expressions").getByText(/without a fallback/)).toBeInTheDocument();
+    expect(details("Expressions").getByText("Fallback Model")).toBeInTheDocument();
 
     fireEvent.change(row("Cards").primaryModel, { target: { value: "deepseek-reasoner" } });
     const written = await saveAll();

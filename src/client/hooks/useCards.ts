@@ -1,22 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiFetch, apiPost } from "@/client/lib/api";
+import { useTaskStore } from "@/client/store/tasks";
 import type { Card, CardSummary } from "@/shared/types";
-
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
 
 export function useCards(
   params: { search?: string; cefr?: string; page?: number; limit?: number },
@@ -56,74 +42,66 @@ export function useCard(id: number | null, initialData?: Card) {
   });
 }
 
-export function useGenerateDeep() {
+export function useGenerateDeep(cardId?: number, word?: string) {
   const qc = useQueryClient();
-  const [activeJobId, setActiveJobId] = useState<string | null>(null);
-  const [isCancelling, setIsCancelling] = useState(false);
-  const activeJobIdRef = useRef<string | null>(null);
-  const pollAbortRef = useRef<AbortController | null>(null);
-  const cancelledByUserRef = useRef(false);
+  const [lastId, setLastId] = useState<number | undefined>(cardId);
+  const effectiveId = cardId ?? lastId;
 
-  useEffect(() => () => {
-    pollAbortRef.current?.abort();
-  }, []);
+  // Task state lives in useTaskStore so closing the dialog or switching cards
+  // never aborts polling or swallows completion/failure toasts.
+  const task = useTaskStore((s) =>
+    effectiveId != null
+      ? s.tasks.find((t) => t.kind === "deep" && t.cardId === effectiveId)
+      : undefined,
+  );
 
-  const mutation = useMutation({
-    mutationFn: async (cardId: number): Promise<Card | null> => {
-      cancelledByUserRef.current = false;
-      const pollAbort = new AbortController();
-      pollAbortRef.current = pollAbort;
-      try {
-        const result = await apiPost<Card | { jobId: string }>(`/api/cards/${cardId}/deep?async=1`, {});
-        if (!("jobId" in result)) return result;
-        activeJobIdRef.current = result.jobId;
-        setActiveJobId(result.jobId);
-        for (;;) {
-          if (pollAbort.signal.aborted) return null;
-          const job = await apiFetch<{ status: string; error?: string }>(`/api/jobs/${result.jobId}`);
-          if (job.status === "done") return apiFetch<Card>(`/api/cards/${cardId}`);
-          if (job.status === "cancelled" && cancelledByUserRef.current) return null;
-          if (job.status === "failed" || job.status === "cancelled") {
-            throw new Error(job.error || "Generation stopped");
-          }
-          await sleep(1000, pollAbort.signal);
-        }
-      } finally {
-        if (pollAbortRef.current === pollAbort) pollAbortRef.current = null;
-        activeJobIdRef.current = null;
-        setActiveJobId(null);
-        setIsCancelling(false);
-      }
+  const mutate = useCallback(
+    (targetId: number, opts?: { force?: boolean; word?: string }) => {
+      setLastId(targetId);
+      void useTaskStore.getState().submitDeep(targetId, {
+        word: opts?.word ?? (targetId === cardId ? word : undefined),
+        force: opts?.force,
+        qc,
+      }).catch(() => {
+        // Error is already stored on the task and toasted by useTaskStore.
+      });
     },
-    // Both the open detail and the count of cards awaiting analysis change.
-    onSuccess: (card) => {
-      if (card) qc.invalidateQueries({ queryKey: ["cards"] });
+    [cardId, word, qc],
+  );
+
+  const mutateAsync = useCallback(
+    (targetId: number, opts?: { force?: boolean; word?: string }) => {
+      setLastId(targetId);
+      return useTaskStore.getState().submitDeep(targetId, {
+        word: opts?.word ?? (targetId === cardId ? word : undefined),
+        force: opts?.force,
+        qc,
+      });
     },
-  });
+    [cardId, word, qc],
+  );
 
   const cancel = useCallback(async () => {
-    const jobId = activeJobIdRef.current;
-    if (!jobId) return;
-    cancelledByUserRef.current = true;
-    setIsCancelling(true);
-    try {
-      const res = await apiPost<{ status?: string }>(`/api/jobs/${jobId}/cancel`, {});
-      if (res?.status === "done") {
-        cancelledByUserRef.current = false;
-        qc.invalidateQueries({ queryKey: ["cards"] });
-      }
-    } catch {
-      // If the cancel call fails, wake the poll loop so it observes the real job status.
-    } finally {
-      pollAbortRef.current?.abort();
-    }
-  }, [qc]);
+    if (!task || task.status !== "running") return;
+    await useTaskStore.getState().cancelTask(task.id);
+  }, [task]);
+
+  const isPending = task?.status === "running";
+  const isError = task?.status === "failed";
+  const isSuccess = task?.status === "done";
+  const error = isError ? (task.errorCause ?? new Error(task.error ?? "Generation failed")) : null;
 
   return {
-    ...mutation,
+    mutate,
+    mutateAsync,
+    isPending,
+    isError,
+    isSuccess,
+    error,
+    data: task?.deepCard ?? null,
     cancel,
-    canCancel: activeJobId !== null,
-    isCancelling,
+    canCancel: Boolean(isPending && task?.jobId),
+    isCancelling: Boolean(task?.cancelRequested),
   };
 }
 

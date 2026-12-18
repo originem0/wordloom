@@ -22,13 +22,16 @@ import { db } from "../../db/index.js";
 import { encounters, expressions, sessions, settings, talkThreads, talkTurns } from "../../db/schema.js";
 import { hashSessionId } from "../../middleware/auth.js";
 import { loadEntry } from "../../services/expressions-view.js";
+import { selectReviewTurns } from "../../services/expressions-talk.js";
 import type {
+  BatchStatusResponse,
   PracticeResponse,
   StatsResponse,
   TalkListResponse,
   TalkReview,
   TalkThreadResponse,
   TalkTurn,
+  TryResponse,
 } from "../../../shared/expressions.js";
 
 const HOST = "wordloom.test";
@@ -236,5 +239,77 @@ describe("v4 talk focus, spontaneous detection, review & micro-output", () => {
     expect((await loadEntry(b.id))!.folded.level).toBe(0);
     const allAttempts = await db.select().from(encounters).where(eq(encounters.kind, "attempt")).all();
     expect(allAttempts).toHaveLength(2);
+  });
+
+  it("batch-updates expression statuses via POST /batch-status and reports totalDue on GET /try", async () => {
+    const a = await seed({ status: "seen", activeSince: null, focus: "call it a day", text: "Let's call it a day." });
+    const b = await seed({ status: "seen", activeSince: null, focus: "sleep on it", text: "Let me sleep on it." });
+    const c = await seed({ status: "active", focus: "dawn on", text: "It dawned on me." });
+    const d = await seed({ status: "seen", activeSince: null, focus: "on the fence", text: "I'm on the fence." });
+
+    const res = await request("/batch-status", { ids: [a.id, b.id, c.id, d.id], status: "active" });
+    expect(res.status).toBe(200);
+    const batch = (await res.json()) as BatchStatusResponse;
+    // c was already active, so only a, b, d changed.
+    expect(batch.updated).toBe(3);
+    expect(batch.ids.sort((x, y) => x - y)).toEqual([a.id, b.id, d.id].sort((x, y) => x - y));
+
+    const tryRes = await request("/try");
+    expect(tryRes.status).toBe(200);
+    const body = (await tryRes.json()) as TryResponse;
+    expect(body.items).toHaveLength(3);
+    expect(body.totalDue).toBe(4);
+
+    // Move a & b back to seen in one batch.
+    const backRes = await request("/batch-status", { ids: [a.id, b.id], status: "seen" });
+    expect(backRes.status).toBe(200);
+    expect(((await backRes.json()) as BatchStatusResponse).updated).toBe(2);
+    expect((await loadEntry(a.id))!.row.status).toBe("seen");
+    expect((await loadEntry(a.id))!.row.activeSince).toBeNull();
+  });
+
+  it("detects irregular verbs, separable phrasal verbs, and distinguishes promoted vs logged talk uses", async () => {
+    const granted = await seed({ focus: "take it for granted", text: "Don't take it for granted." });
+    const bringUp = await seed({ focus: "bring up", text: "She brought up the issue." });
+    const alreadyFuture = await seed({
+      focus: "brush it off",
+      text: "He brushed it off.",
+      activeSince: NOW - 5 * DAY,
+    });
+    // Record a pass 1 hour ago so the next promotion isn't due until +1d.
+    await db.insert(encounters).values({
+      expressionId: alreadyFuture.id,
+      kind: "attempt",
+      text: "He brushed it off.",
+      cue: "need",
+      outcome: "pass",
+      createdAt: NOW - 3_600_000,
+    });
+
+    const res = await request("/talk", {
+      said: "I took this for granted and brought the issue up, though she brushed the comment off.",
+    });
+    expect(res.status).toBe(201);
+    const turn = (await res.json()) as TalkTurn;
+
+    const uGranted = turn.usedExpressions.find((u) => u.id === granted.id);
+    const uBringUp = turn.usedExpressions.find((u) => u.id === bringUp.id);
+    const uBrush = turn.usedExpressions.find((u) => u.id === alreadyFuture.id);
+
+    expect(uGranted).toMatchObject({ counted: true, promoted: true, graduated: false });
+    expect(uBringUp).toMatchObject({ counted: true, promoted: true, graduated: false });
+    expect(uBrush).toMatchObject({ counted: true, promoted: false, graduated: false });
+  });
+
+  it("bounds long conversations in selectReviewTurns while keeping opening context and most recent turns", () => {
+    const turns = Array.from({ length: 40 }, (_, i) => ({
+      said: `Turn ${i + 1} said`,
+      reply: `Turn ${i + 1} reply`,
+    }));
+    const selected = selectReviewTurns(turns);
+    expect(selected.length).toBeLessThanOrEqual(24);
+    expect(selected[0].said).toBe("Turn 1 said");
+    expect(selected[1].said).toBe("Turn 2 said");
+    expect(selected.at(-1)?.said).toBe("Turn 40 said");
   });
 });
